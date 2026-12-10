@@ -17,8 +17,10 @@ live preview, then push the result back to Siril as a single undoable step.
   pushed result.
 - Optional mask painted with a lasso or a resizable brush, in exclude or
   include mode, with erase and undo.
-- Preview with wheel zoom, panning and double-click to fit. Hold Space to
-  compare with the original image.
+- Preview with wheel zoom, panning and double-click to fit. Changing the
+  preview resolution keeps the zoomed view. Hold Space to compare with the
+  original image.
+- Saves your settings on request and opens with them next time.
 - Pixels the spikes do not touch go back to Siril bit-identical.
 
 ## Requirements
@@ -65,12 +67,28 @@ Every control has a tooltip with more detail.
 | Spike count | 4, 6, 8 | 4 | Number of spikes, evenly spaced around each star. |
 | Angle | 0–120° | 0° | Rotation of the pattern, counter-clockwise. |
 | Length | 2–600 px | 400 px | Spike length on the largest selected star, in full-resolution pixels. Smaller stars get shorter spikes. |
-| Alternate length | 10–200% | 100% | Length of every second spike, relative to **Length**. Available for 6 and 8 spikes. |
-| Width | 0–10 px | 2 px | Width of the spike lines in full-resolution pixels. 0 draws crisp one-pixel lines; larger values draw softer, wider lines. |
-| Strength | 0–2 | 0.50 | Spike brightness. Each star's spikes are also scaled by the star's own brightness. |
+| Alternate length | 10–200% | 60% | Length of every second spike, relative to **Length**. Available for 6 and 8 spikes. |
+| Width | 0–10 px | 3 px | Width of the spike lines in full-resolution pixels. 0 draws crisp one-pixel lines; larger values draw softer, wider lines. |
+| Strength | 0–2 | 0.75 | Spike brightness. Each star's spikes are also scaled by the star's own brightness. |
 
-Double-click a slider to reset it to its default. **Reset to defaults** resets
-every control and turns the mask off, but keeps the painted mask.
+### Saved settings
+
+**Save settings** stores the current settings, and the window opens with them
+next time. Until settings are saved, it opens with the defaults above. Saved
+are the star selection, spike, preview resolution, mask mode, brush size and
+mask overlay settings. The mask itself and **Enable mask** are not saved,
+because a painted mask belongs to one image. Closing the window or pushing a
+result does not save anything.
+
+- **Reset to defaults** sets every control to its default.
+- **Reset to saved** returns every control to the saved settings.
+
+Both turn the mask off but keep the painted mask. Double-click a slider to
+reset it to its default.
+
+The settings are stored in `~/.config/StarSpikeGenerator/settings.ini` on macOS
+and Linux, and in `%APPDATA%\StarSpikeGenerator\settings.ini` on Windows.
+Deleting the file restores the defaults.
 
 ### Mask
 
@@ -81,7 +99,7 @@ without discarding them.
 | Control | Effect |
 |---|---|
 | Mode | **Exclude painted areas** keeps spikes out of the painted areas. **Include only painted areas** adds spikes only there. |
-| Tool | **Pan** moves the view. **Lasso** paints a freehand outline. **Brush** paints with a round brush. |
+| Tool | **Pan** moves the view. **Lasso** paints a freehand outline. **Brush** paints with a round brush. Hold Cmd/Ctrl to pan with Lasso or Brush selected. |
 | Paint | **Add** paints the mask. **Erase** removes it. |
 | Brush size | 2–1000 px, in full-resolution pixels. |
 | Undo / Clear | Undo the last mask edit, or clear the whole mask. A clear can be undone. |
@@ -92,7 +110,7 @@ without discarding them.
 | Control | Effect |
 |---|---|
 | Fit to viewer | Fits the whole image in the viewer. |
-| Preview resolution | 1200 px to full resolution. Lower resolutions update faster and select the same stars. |
+| Preview resolution | 1200 px to full resolution; 2400 px by default. Lower resolutions update faster and select the same stars. When zoomed in or out, changing it keeps the same view. |
 | Show original | Shows the original image until clicked again. |
 
 ## Keyboard and mouse
@@ -104,6 +122,7 @@ without discarding them.
 | Double-click | Fit the image to the viewer. |
 | Left drag (Pan tool) | Pan. |
 | Middle drag | Pan with any tool. |
+| Cmd/Ctrl + drag | Pan with any tool. While Cmd/Ctrl is held, the cursor shows the pan hand. |
 | Option/Alt + drag | Erase with the lasso or brush (adds when **Erase** is selected). |
 | `[` and `]` | Shrink or enlarge the brush. |
 | Cmd/Ctrl+Z | Undo the last mask edit. |

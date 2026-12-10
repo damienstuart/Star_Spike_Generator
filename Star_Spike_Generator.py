@@ -18,8 +18,12 @@ Features:
     the star's own color and brightness.
   * Optional mask painted with a lasso or a resizable brush (add or erase),
     in exclude or include mode, with undo.
-  * Preview with wheel zoom, panning and double-click to fit. Hold Space to
-    compare with the original image.
+  * Preview with wheel zoom, panning and double-click to fit. Changing the
+    preview resolution keeps the zoomed view. Hold Space to compare with the
+    original image.
+  * Save settings stores the current settings, and the window opens with
+    them next time. Reset to defaults and Reset to saved return to the
+    defaults or to the saved settings.
   * Pixels the spikes do not touch are returned to Siril bit-identical.
 
 Install: put this file in a folder listed under Preferences -> Scripts in Siril,
@@ -65,6 +69,7 @@ from PyQt6.QtCore import (
     QPointF,
     QRect,
     QRectF,
+    QSettings,
     Qt,
     QThread,
     QTimer,
@@ -77,6 +82,7 @@ from PyQt6.QtGui import (
     QPainter,
     QPainterPath,
     QPainterPathStroker,
+    QPalette,
     QPen,
     QPolygonF,
     QShortcut,
@@ -105,13 +111,45 @@ from PyQt6.QtWidgets import (
 APP_TITLE = "Star Spike Generator"
 APP_VERSION = "1.0.0"
 APP_AUTHOR = "Damien Stuart"
-PREVIEW_MAX = 1600
+PREVIEW_MAX = 2400
+# Preview resolutions offered, as (label, longest side in pixels); 0 means
+# full resolution.
+PREVIEW_RESOLUTIONS = (
+    ("Preview: 1200 px", 1200),
+    ("Preview: 1600 px", 1600),
+    ("Preview: 2400 px", 2400),
+    ("Preview: 3200 px", 3200),
+    ("Preview: Full resolution", 0),
+)
 SPIKE_COUNTS = (4, 6, 8)
-DEFAULT_SPIKE_COUNT = 4
 # Spike counts that expose the alternate-length control.
 ALTERNATING_SPIKE_COUNTS = (6, 8)
-DEFAULT_BRUSH_SIZE = 120  # full-resolution pixels
+MASK_MODES = ("exclude", "include")
 BRUSH_SIZE_STEP = 1.25  # factor applied by the [ and ] shortcuts
+
+# Control values on first run and for Reset to defaults. The keys are also
+# the names the last-used settings are saved under. Sizes are in
+# full-resolution pixels; the alternate length is a percentage.
+DEFAULT_SETTINGS = {
+    "min_diameter": 100.0,
+    "feather": 40.0,
+    "highlight": False,
+    "spike_count": 4,
+    "angle": 0.0,
+    "length": 400.0,
+    "alternate_length": 60.0,
+    "width": 3.0,
+    "strength": 0.75,
+    "preview_resolution": PREVIEW_MAX,
+    "mask_mode": "exclude",
+    "brush_size": 120.0,
+    "show_mask_overlay": False,
+}
+# The last-used settings are saved in an INI file in the user's configuration
+# folder: ~/.config/StarSpikeGenerator/settings.ini on macOS and Linux,
+# %APPDATA%\StarSpikeGenerator\settings.ini on Windows.
+SETTINGS_ORGANIZATION = "StarSpikeGenerator"
+SETTINGS_APPLICATION = "settings"
 
 
 @dataclass
@@ -1114,6 +1152,60 @@ def rasterize_mask(
     return (raster > 127).astype(np.float32)
 
 
+def settings_store() -> QSettings:
+    """The INI file holding the last-used settings."""
+    return QSettings(
+        QSettings.Format.IniFormat,
+        QSettings.Scope.UserScope,
+        SETTINGS_ORGANIZATION,
+        SETTINGS_APPLICATION,
+    )
+
+
+def load_settings(store: QSettings) -> dict:
+    """
+    Saved settings merged over DEFAULT_SETTINGS. A missing or unreadable
+    value, or a choice that is not offered, uses its default. Numeric values
+    are kept as saved; the controls clamp them to their ranges.
+    """
+    settings = dict(DEFAULT_SETTINGS)
+    for key, default in DEFAULT_SETTINGS.items():
+        if not store.contains(key):
+            continue
+        raw = store.value(key)
+        try:
+            if isinstance(default, bool):
+                value = str(raw).strip().lower() in ("true", "1", "yes")
+            elif isinstance(default, int):
+                value = int(raw)
+            elif isinstance(default, float):
+                value = float(raw)
+                if not np.isfinite(value):
+                    continue
+            else:
+                value = str(raw)
+        except (TypeError, ValueError):
+            continue
+        settings[key] = value
+    choices = {
+        "spike_count": SPIKE_COUNTS,
+        "preview_resolution": tuple(side for _label, side in PREVIEW_RESOLUTIONS),
+        "mask_mode": MASK_MODES,
+    }
+    for key, allowed in choices.items():
+        if settings[key] not in allowed:
+            settings[key] = DEFAULT_SETTINGS[key]
+    return settings
+
+
+def save_settings(store: QSettings, settings: dict) -> bool:
+    """Write ``settings`` to the INI file; returns whether the write succeeded."""
+    for key in DEFAULT_SETTINGS:
+        store.setValue(key, settings[key])
+    store.sync()
+    return store.status() == QSettings.Status.NoError
+
+
 def resize_preview(rgb: np.ndarray, max_side: int = PREVIEW_MAX) -> np.ndarray:
     h, w = rgb.shape[:2]
     scale = min(1.0, max_side / max(h, w))
@@ -1354,6 +1446,53 @@ class NumericControl(QWidget):
         self.valueChanged.emit(float(value))
 
 
+def secondary_text_color(palette: QPalette) -> QColor:
+    """
+    Dimmed color for secondary text: the theme's window text, as drawn on the
+    window background, moved 35% of the way toward that background. It
+    stays readable in light and dark themes.
+    """
+    window = palette.color(QPalette.ColorRole.Window)
+    text = palette.color(QPalette.ColorRole.WindowText)
+    opacity = text.alphaF()
+
+    def channel(text_value: int, window_value: int) -> int:
+        drawn = opacity * text_value + (1.0 - opacity) * window_value
+        return int(round(0.65 * drawn + 0.35 * window_value))
+
+    return QColor(
+        channel(text.red(), window.red()),
+        channel(text.green(), window.green()),
+        channel(text.blue(), window.blue()),
+    )
+
+
+class SecondaryLabel(QLabel):
+    """Label in the secondary text color, updated when the theme changes."""
+
+    def __init__(self, text: str = ""):
+        super().__init__(text)
+        self._apply_color()
+
+    def changeEvent(self, event) -> None:
+        super().changeEvent(event)
+        if event.type() in (
+            QEvent.Type.PaletteChange,
+            QEvent.Type.ApplicationPaletteChange,
+            QEvent.Type.StyleChange,
+        ):
+            self._apply_color()
+
+    def _apply_color(self) -> None:
+        # Derived from the application palette, not this label's own, so
+        # setting the color does not feed back into the next update.
+        color = secondary_text_color(QApplication.palette(self))
+        palette = self.palette()
+        if palette.color(QPalette.ColorRole.WindowText) != color:
+            palette.setColor(QPalette.ColorRole.WindowText, color)
+            self.setPalette(palette)
+
+
 class CollapsibleSection(QWidget):
     """
     Titled control group whose contents can be hidden by clicking its title.
@@ -1446,7 +1585,8 @@ class ZoomPreview(QScrollArea):
     Scrollable viewer with wheel zoom, panning and mask editing tools.
 
     Tools: "pan" (left-drag pans), "lasso" (drag a closed region) and
-    "brush" (paint with a round brush). Middle-drag pans with any tool, and
+    "brush" (paint with a round brush). Middle-drag, or left-drag with the
+    pan key held (Command on macOS, Ctrl elsewhere), pans with any tool, and
     a left double-click fits the image to the viewer with any tool; a dot the
     brush painted on the double-click's first click is withdrawn through
     ``stroke_withdrawn_callback()``. Finished strokes are reported in preview-pixel coordinates through
@@ -1464,6 +1604,12 @@ class ZoomPreview(QScrollArea):
 
     LASSO_COLOR = QColor(70, 170, 255)
     ERASE_COLOR = QColor(255, 150, 60)
+    # Zoom limits, in screen pixels per preview pixel.
+    MIN_ZOOM = 0.1
+    MAX_ZOOM = 12.0
+    # Held, left-drag pans with any tool. Qt reports the Command key on macOS
+    # as the Control modifier, so this is Command on macOS and Ctrl elsewhere.
+    PAN_MODIFIER = Qt.KeyboardModifier.ControlModifier
 
     def __init__(self):
         super().__init__()
@@ -1508,27 +1654,94 @@ class ZoomPreview(QScrollArea):
         self._stroke_outline: QPainterPath | None = None  # canvas coordinates
         self._hover: QPointF | None = None  # brush cursor, canvas coordinates
         self._hover_erase = False
-        self._apply_tool_cursor()
+        # Last mouse position over the viewport (viewport coordinates), or
+        # None while the mouse is elsewhere.
+        self._pointer: QPoint | None = None
+        self._pan_key_held = False
+        self._update_pointer_feedback()
 
     # ----- state setters -------------------------------------------------
 
     def set_source_image(self, image: QImage) -> None:
+        """
+        Show ``image``. An image of a different size is the same picture at
+        another preview resolution: when zoomed in or out, the view keeps
+        its magnification and the point at its center, within the zoom
+        limits. When fitted, the new image is fitted. The brush size and any
+        stroke in progress are rescaled to the new image's pixels.
+        """
+        previous = self.source_image
+        resized = (
+            not previous.isNull()
+            and not image.isNull()
+            and previous.size() != image.size()
+        )
+        keep_view = resized and not self.fit_mode
+        if keep_view:
+            view_center = self._view_center_fraction()
+        if resized:
+            ratio = image.width() / previous.width()
+            self._stroke_points = [
+                QPointF(point.x() * ratio, point.y() * ratio)
+                for point in self._stroke_points
+            ]
+            self._set_hover(None)
+            self.brush_diameter = max(self.brush_diameter * ratio, 0.5)
         self.source_image = image
         self._zoomed_out = None
         # A mask computed for a new preview resolution waits for the matching
         # source image before it can be shown.
         if self._overlay is None or self._overlay.size() != image.size():
             self._rebuild_overlay()
+        if keep_view:
+            self.zoom = float(
+                np.clip(
+                    self.zoom * previous.width() / image.width(),
+                    self.MIN_ZOOM,
+                    self.MAX_ZOOM,
+                )
+            )
         self._layout_canvas()
+        if keep_view:
+            self._center_view_on(view_center)
         self.canvas.update()
+
+    def _view_center_fraction(self) -> tuple[float, float]:
+        """Viewport center as a fraction of the image's width and height."""
+        viewport = self.viewport()
+        center = self.canvas.mapFrom(
+            viewport, QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+        )
+        return (
+            center.x() / max(self.canvas.width(), 1),
+            center.y() / max(self.canvas.height(), 1),
+        )
+
+    def _center_view_on(self, fraction: tuple[float, float]) -> None:
+        """Scroll so the given fraction of the image is at the viewport center."""
+        viewport = self.viewport()
+        self.horizontalScrollBar().setValue(
+            int(round(fraction[0] * self.canvas.width() - viewport.width() / 2.0))
+        )
+        self.verticalScrollBar().setValue(
+            int(round(fraction[1] * self.canvas.height() - viewport.height() / 2.0))
+        )
 
     def set_tool(self, tool: str) -> None:
         self._cancel_stroke()
         self._click_dot_committed = False
         self.tool = tool
-        if tool != "brush":
-            self._set_hover(None)
-        self._apply_tool_cursor()
+        self._update_pointer_feedback()
+
+    def set_pan_key_held(self, held: bool) -> None:
+        """
+        Track the pan key. While it is held, a left-drag pans with any tool
+        and the cursor shows the pan hand instead of the lasso or brush.
+        """
+        held = bool(held)
+        if held != self._pan_key_held:
+            self._pan_key_held = held
+            self._update_pointer_feedback()
 
     def set_erase_mode(self, erase: bool) -> None:
         self.erase_mode = bool(erase)
@@ -1604,7 +1817,9 @@ class ZoomPreview(QScrollArea):
                 )
                 old_zoom = self.zoom
                 self.fit_mode = False
-                self.zoom = float(np.clip(self.zoom * (1.2 ** steps), 0.1, 12.0))
+                self.zoom = float(
+                    np.clip(self.zoom * (1.2 ** steps), self.MIN_ZOOM, self.MAX_ZOOM)
+                )
                 ratio = self.zoom / max(old_zoom, 1e-6)
                 self._layout_canvas()
                 self.horizontalScrollBar().setValue(
@@ -1616,8 +1831,10 @@ class ZoomPreview(QScrollArea):
                 return True
         elif etype == QEvent.Type.MouseButtonPress:
             button = event.button()
+            self.set_pan_key_held(self._pan_key_in(event))
             if button == Qt.MouseButton.MiddleButton or (
-                button == Qt.MouseButton.LeftButton and self.tool == "pan"
+                button == Qt.MouseButton.LeftButton
+                and (self.tool == "pan" or self._pan_key_held)
             ):
                 self._begin_pan(event)
                 return True
@@ -1628,6 +1845,7 @@ class ZoomPreview(QScrollArea):
                 self._begin_stroke(event)
                 return True
         elif etype == QEvent.Type.MouseMove:
+            self._pointer = event.position().toPoint()
             if self.dragging:
                 delta = event.position().toPoint() - self.drag_start
                 self.horizontalScrollBar().setValue(self.h_start - delta.x())
@@ -1636,7 +1854,10 @@ class ZoomPreview(QScrollArea):
             if self._stroke_active:
                 self._extend_stroke(event)
                 return True
-            if self.tool == "brush":
+            # Key presses go to the window with focus, so a pan key pressed or
+            # released over another window is only seen here.
+            self.set_pan_key_held(self._pan_key_in(event))
+            if self.tool == "brush" and not self._pan_key_held:
                 self._hover_erase = self.erase_mode != self._alt_held(event)
                 self._set_hover(
                     QPointF(
@@ -1652,10 +1873,13 @@ class ZoomPreview(QScrollArea):
                 Qt.MouseButton.MiddleButton,
             ):
                 self.dragging = False
-                self._apply_tool_cursor()
+                self._pan_key_held = self._pan_key_in(event)
+                self._update_pointer_feedback()
                 return True
             if self._stroke_active and event.button() == Qt.MouseButton.LeftButton:
                 self._finish_stroke()
+                self._pan_key_held = self._pan_key_in(event)
+                self._update_pointer_feedback()
                 return True
         elif (
             etype == QEvent.Type.MouseButtonDblClick
@@ -1665,6 +1889,7 @@ class ZoomPreview(QScrollArea):
             self._fit_on_double_click(event)
             return True
         elif etype == QEvent.Type.Leave:
+            self._pointer = None
             self._set_hover(None)
         return super().eventFilter(watched, event)
 
@@ -1672,19 +1897,43 @@ class ZoomPreview(QScrollArea):
     def _alt_held(event) -> bool:
         return bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
 
-    def _apply_tool_cursor(self) -> None:
-        self.viewport().setCursor(
-            Qt.CursorShape.OpenHandCursor
-            if self.tool == "pan"
-            else Qt.CursorShape.CrossCursor
+    @classmethod
+    def _pan_key_in(cls, event) -> bool:
+        return bool(event.modifiers() & cls.PAN_MODIFIER)
+
+    def _update_pointer_feedback(self) -> None:
+        """
+        Set the cursor and the brush outline for the current tool and state:
+        a closed hand while panning, an open hand when a left-drag would pan,
+        and otherwise a crosshair, with the brush outline at the pointer for
+        the brush. A stroke in progress keeps its crosshair and outline even
+        if the pan key is pressed.
+        """
+        if self.dragging:
+            shape = Qt.CursorShape.ClosedHandCursor
+        elif not self._stroke_active and (self.tool == "pan" or self._pan_key_held):
+            shape = Qt.CursorShape.OpenHandCursor
+        else:
+            shape = Qt.CursorShape.CrossCursor
+        self.viewport().setCursor(shape)
+
+        show_brush = (
+            self.tool == "brush"
+            and not self.dragging
+            and (self._stroke_active or not self._pan_key_held)
+            and self._pointer is not None
         )
+        if not show_brush:
+            self._set_hover(None)
+        elif self._hover is None:
+            self._set_hover(QPointF(self.canvas.mapFrom(self.viewport(), self._pointer)))
 
     def _begin_pan(self, event) -> None:
         self.dragging = True
         self.drag_start = event.position().toPoint()
         self.h_start = self.horizontalScrollBar().value()
         self.v_start = self.verticalScrollBar().value()
-        self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+        self._update_pointer_feedback()
 
     # ----- strokes -------------------------------------------------------
 
@@ -1968,14 +2217,16 @@ class SpikeGeneratorWindow(QMainWindow):
                 "not touch are returned unchanged."
             )
 
-        self.preview_base = resize_preview(self.base_full)
-        self.preview_scale = self.preview_base.shape[1] / self.base_full.shape[1]
+        # The window opens with the saved settings; Save settings replaces
+        # them and Reset to saved returns to them.
+        self.settings_store = settings_store()
+        self.saved_settings = load_settings(self.settings_store)
         # Display images for the original/processed toggle, so switching
         # views never recomputes the spikes. The processed image is the
         # latest finished preview; it is None until one arrives at the
         # current resolution.
-        self._original_image = to_qimage(self.preview_base)
         self._processed_image: QImage | None = None
+        self.set_preview_base(self.saved_settings["preview_resolution"])
         # View state to restore when Space is released; None while Space is
         # not held.
         self._space_restore_view: bool | None = None
@@ -2010,6 +2261,7 @@ class SpikeGeneratorWindow(QMainWindow):
         self.timer.timeout.connect(self.request_preview)
 
         self._connect_signals()
+        self.apply_settings(self.saved_settings)
         self.update_spike_controls()
         self.update_mask_enabled()
         self.update_brush_size()
@@ -2027,16 +2279,12 @@ class SpikeGeneratorWindow(QMainWindow):
             "the same."
         )
         self.preview_resolution_combo = QComboBox()
-        for label, max_side in (
-            ("Preview: 1200 px", 1200),
-            ("Preview: 1600 px", 1600),
-            ("Preview: 2400 px", 2400),
-            ("Preview: 3200 px", 3200),
-            ("Preview: Full resolution", 0),
-        ):
+        for label, max_side in PREVIEW_RESOLUTIONS:
             self.preview_resolution_combo.addItem(label, max_side)
         self.preview_resolution_combo.setCurrentIndex(
-            self.preview_resolution_combo.findData(PREVIEW_MAX)
+            self.preview_resolution_combo.findData(
+                DEFAULT_SETTINGS["preview_resolution"]
+            )
         )
         self.preview_resolution_combo.setToolTip(
             "Size of the preview image. Lower resolutions update faster. Stars "
@@ -2052,8 +2300,13 @@ class SpikeGeneratorWindow(QMainWindow):
         )
 
         # Star selection.
-        self.min_diameter_control = NumericControl(1, 300, 1, 100, 0, " px")
-        self.feather_control = NumericControl(0.5, 40.0, 0.5, 40.0, 1, " px")
+        defaults = DEFAULT_SETTINGS
+        self.min_diameter_control = NumericControl(
+            1, 300, 1, defaults["min_diameter"], 0, " px"
+        )
+        self.feather_control = NumericControl(
+            0.5, 40.0, 0.5, defaults["feather"], 1, " px"
+        )
         self.highlight_checkbox = QCheckBox("Highlight selected stars")
         self.highlight_checkbox.setToolTip(
             "Tint the stars that get spikes green in the preview. A fainter "
@@ -2065,13 +2318,23 @@ class SpikeGeneratorWindow(QMainWindow):
         for count in SPIKE_COUNTS:
             self.spike_count_combo.addItem(f"{count} spikes", count)
         self.spike_count_combo.setCurrentIndex(
-            self.spike_count_combo.findData(DEFAULT_SPIKE_COUNT)
+            self.spike_count_combo.findData(defaults["spike_count"])
         )
-        self.angle_control = NumericControl(0.0, 120.0, 1.0, 0.0, 1, "°")
-        self.length_control = NumericControl(2.0, 600.0, 2.0, 400.0, 0, " px")
-        self.alternate_length_control = NumericControl(10, 200, 5, 100, 0, "%")
-        self.width_control = NumericControl(0.0, 10.0, 0.10, 2.0, 2, " px")
-        self.strength_control = NumericControl(0.0, 2.0, 0.05, 0.50, 2)
+        self.angle_control = NumericControl(
+            0.0, 120.0, 1.0, defaults["angle"], 1, "°"
+        )
+        self.length_control = NumericControl(
+            2.0, 600.0, 2.0, defaults["length"], 0, " px"
+        )
+        self.alternate_length_control = NumericControl(
+            10, 200, 1, defaults["alternate_length"], 0, "%"
+        )
+        self.width_control = NumericControl(
+            0.0, 10.0, 0.10, defaults["width"], 2, " px"
+        )
+        self.strength_control = NumericControl(
+            0.0, 2.0, 0.05, defaults["strength"], 2
+        )
 
         # Mask.
         self.mask_enabled_checkbox = QCheckBox("Enable mask")
@@ -2098,7 +2361,8 @@ class SpikeGeneratorWindow(QMainWindow):
             self.mask_tool_group.addButton(button)
         self.pan_button.setChecked(True)
         self.pan_button.setToolTip(
-            "Drag the image to move around. Middle-drag pans with any tool."
+            "Drag the image to move around. With any tool, middle-drag or "
+            "Cmd/Ctrl-drag also pans."
         )
         self.lasso_button.setToolTip(
             "Drag on the image to outline an area. Releasing closes the outline."
@@ -2126,7 +2390,7 @@ class SpikeGeneratorWindow(QMainWindow):
         )
 
         self.brush_size_control = NumericControl(
-            2, 1000, 1, DEFAULT_BRUSH_SIZE, 0, " px"
+            2, 1000, 1, defaults["brush_size"], 0, " px"
         )
         self.undo_mask_button = QPushButton("Undo")
         self.undo_mask_button.setToolTip("Undo the last mask edit (Cmd/Ctrl+Z).")
@@ -2142,8 +2406,18 @@ class SpikeGeneratorWindow(QMainWindow):
         # Actions.
         self.reset_button = QPushButton("Reset to defaults")
         self.reset_button.setToolTip(
-            "Restore every control to its default value. Painted mask areas "
-            "are kept."
+            "Restore every control to its default value and turn the mask "
+            "off. Painted mask areas are kept."
+        )
+        self.reset_saved_button = QPushButton("Reset to saved")
+        self.reset_saved_button.setToolTip(
+            "Restore the settings last saved with Save settings and turn the "
+            "mask off. Painted mask areas are kept."
+        )
+        self.save_settings_button = QPushButton("Save settings")
+        self.save_settings_button.setToolTip(
+            f"Save the current settings. {APP_TITLE} opens with them next "
+            "time. The painted mask and Enable mask are not saved."
         )
         self.push_button = QPushButton("Push result to Siril")
         self.push_button.setMinimumHeight(42)
@@ -2303,7 +2577,7 @@ class SpikeGeneratorWindow(QMainWindow):
         mask_form.addRow(self.show_mask_checkbox)
         mask_help = QLabel(
             "Choose Lasso or Brush, then draw on the image. Hold Option/Alt to "
-            "erase with either tool."
+            "erase with either tool, or Cmd/Ctrl to pan."
         )
         mask_help.setWordWrap(True)
         mask_form.addRow(mask_help)
@@ -2320,7 +2594,11 @@ class SpikeGeneratorWindow(QMainWindow):
         left.addWidget(self.spikes_section)
         left.addWidget(self.mask_section)
         left.addSpacing(6)
-        left.addWidget(self.reset_button)
+        left.addLayout(
+            self.button_row(
+                self.reset_button, self.reset_saved_button, self.save_settings_button
+            )
+        )
         left.addStretch(1)
         left_widget = QWidget()
         left_widget.setLayout(left)
@@ -2375,9 +2653,12 @@ class SpikeGeneratorWindow(QMainWindow):
 
         # Create the status bar up front so status messages do not shift the
         # layout when they first appear.
-        hint = QLabel("Space: show original  ·  Double-click: fit  ·  Wheel: zoom")
-        hint.setStyleSheet("QLabel { color: palette(mid); padding-right: 6px; }")
-        self.statusBar().addPermanentWidget(hint)
+        self.shortcut_hint = SecondaryLabel(
+            "Space: show original  ·  Double-click: fit  ·  Wheel: zoom  ·  "
+            "Cmd/Ctrl-drag: pan"
+        )
+        self.shortcut_hint.setContentsMargins(0, 0, 6, 0)
+        self.statusBar().addPermanentWidget(self.shortcut_hint)
 
     def _connect_signals(self) -> None:
         for control in self.spike_setting_controls():
@@ -2416,7 +2697,13 @@ class SpikeGeneratorWindow(QMainWindow):
         )
         self.show_original_button.toggled.connect(self.update_show_original)
         self.fit_button.clicked.connect(self.viewer.fit_to_viewer)
-        self.reset_button.clicked.connect(self.reset_controls)
+        self.reset_button.clicked.connect(
+            lambda: self.reset_controls(DEFAULT_SETTINGS)
+        )
+        self.reset_saved_button.clicked.connect(
+            lambda: self.reset_controls(self.saved_settings)
+        )
+        self.save_settings_button.clicked.connect(self.save_current_settings)
         self.push_button.clicked.connect(self.push_to_siril)
         self.close_button.clicked.connect(self.close)
 
@@ -2446,6 +2733,11 @@ class SpikeGeneratorWindow(QMainWindow):
         Hold Space to show the original image. The key is consumed while this
         window is active so it never also presses a focused button, toggles a
         checkbox or edits a value box.
+
+        Holding the pan key (Command on macOS, Ctrl elsewhere) is passed to
+        the viewer, wherever keyboard focus is, so its cursor shows the pan
+        hand. The key still reaches its target, so shortcuts such as Cmd+Z
+        keep working.
         """
         etype = event.type()
         if (
@@ -2460,9 +2752,16 @@ class SpikeGeneratorWindow(QMainWindow):
                 else:
                     self.end_original_peek()
             return True
+        if (
+            etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
+            and event.key() == Qt.Key.Key_Control
+            and self.isActiveWindow()
+        ):
+            self.viewer.set_pan_key_held(etype == QEvent.Type.KeyPress)
         if etype == QEvent.Type.WindowDeactivate and watched is self:
-            # The key release goes elsewhere once the window loses focus.
+            # Key releases go elsewhere once the window loses focus.
             self.end_original_peek()
+            self.viewer.set_pan_key_held(False)
         return super().eventFilter(watched, event)
 
     def begin_original_peek(self) -> None:
@@ -2508,34 +2807,72 @@ class SpikeGeneratorWindow(QMainWindow):
             "render_scale": self.preview_scale if preview else 1.0,
         }
 
-    def reset_controls(self) -> None:
-        for control in (
-            self.min_diameter_control,
-            self.feather_control,
-            self.angle_control,
-            self.length_control,
-            self.alternate_length_control,
-            self.width_control,
-            self.strength_control,
-            self.brush_size_control,
-        ):
-            control.setValue(control.default_value)
+    # ----- settings --------------------------------------------------------------
+
+    def current_settings(self) -> dict:
+        """The control values that are saved between sessions."""
+        return {
+            "min_diameter": self.min_diameter_control.value(),
+            "feather": self.feather_control.value(),
+            "highlight": self.highlight_checkbox.isChecked(),
+            "spike_count": int(self.spike_count_combo.currentData()),
+            "angle": self.angle_control.value(),
+            "length": self.length_control.value(),
+            "alternate_length": self.alternate_length_control.value(),
+            "width": self.width_control.value(),
+            "strength": self.strength_control.value(),
+            "preview_resolution": int(self.preview_resolution_combo.currentData()),
+            "mask_mode": str(self.mask_mode_combo.currentData()),
+            "brush_size": self.brush_size_control.value(),
+            "show_mask_overlay": self.show_mask_checkbox.isChecked(),
+        }
+
+    def apply_settings(self, settings: dict) -> None:
+        """Set the saved controls; numeric values are clamped to their ranges."""
+        self.min_diameter_control.setValue(settings["min_diameter"])
+        self.feather_control.setValue(settings["feather"])
+        self.highlight_checkbox.setChecked(settings["highlight"])
         self.spike_count_combo.setCurrentIndex(
-            self.spike_count_combo.findData(DEFAULT_SPIKE_COUNT)
+            self.spike_count_combo.findData(settings["spike_count"])
         )
-        self.highlight_checkbox.setChecked(False)
+        self.angle_control.setValue(settings["angle"])
+        self.length_control.setValue(settings["length"])
+        self.alternate_length_control.setValue(settings["alternate_length"])
+        self.width_control.setValue(settings["width"])
+        self.strength_control.setValue(settings["strength"])
+        self.preview_resolution_combo.setCurrentIndex(
+            self.preview_resolution_combo.findData(settings["preview_resolution"])
+        )
+        self.mask_mode_combo.setCurrentIndex(
+            self.mask_mode_combo.findData(settings["mask_mode"])
+        )
+        self.brush_size_control.setValue(settings["brush_size"])
+        self.show_mask_checkbox.setChecked(settings["show_mask_overlay"])
+
+    def save_current_settings(self) -> None:
+        settings = self.current_settings()
+        if save_settings(self.settings_store, settings):
+            self.saved_settings = settings
+            self.statusBar().showMessage("Settings saved.", 4000)
+        else:
+            message = (
+                f"Could not save the settings to {self.settings_store.fileName()}."
+            )
+            self.siril.log(f"{APP_TITLE}: {message}")
+            self.statusBar().showMessage(message, 8000)
+
+    def reset_controls(self, settings: dict) -> None:
+        """
+        Apply ``settings`` and return to the opening state: mask off and
+        collapsed, Pan tool, Add, and the processed view. Painted mask areas
+        and their undo history are kept.
+        """
+        self.apply_settings(settings)
         self.mask_enabled_checkbox.setChecked(False)
         self.mask_section.set_expanded(False)
-        self.mask_mode_combo.setCurrentIndex(
-            self.mask_mode_combo.findData("exclude")
-        )
         self.pan_button.setChecked(True)
         self.add_button.setChecked(True)
-        self.show_mask_checkbox.setChecked(False)
         self.show_original_button.setChecked(False)
-        self.preview_resolution_combo.setCurrentIndex(
-            self.preview_resolution_combo.findData(PREVIEW_MAX)
-        )
         self.schedule_preview()
 
     # ----- mask editing ----------------------------------------------------------
@@ -2579,9 +2916,10 @@ class SpikeGeneratorWindow(QMainWindow):
     def on_mask_stroke(
         self, kind: str, points: list[tuple[float, float]], erase: bool
     ) -> None:
-        # Strokes arrive in preview coordinates; store them in
-        # full-resolution coordinates.
-        inverse = 1.0 / max(self.preview_scale, 1e-9)
+        # Strokes arrive in the pixels of the image on screen, which lags the
+        # Preview resolution setting until the new preview is ready; store
+        # them in full-resolution coordinates.
+        inverse = 1.0 / self.displayed_scale()
         stroke = MaskStroke(
             kind=kind,
             points=tuple((x * inverse, y * inverse) for x, y in points),
@@ -2634,9 +2972,16 @@ class SpikeGeneratorWindow(QMainWindow):
             return
         self.viewer.set_tool(button.property("tool_name"))
 
+    def displayed_scale(self) -> float:
+        """Pixels of the image on screen per full-resolution pixel."""
+        shown = self.viewer.source_image
+        if shown.isNull():
+            return self.preview_scale
+        return shown.width() / self.base_full.shape[1]
+
     def update_brush_size(self, *_args) -> None:
         self.viewer.set_brush_diameter(
-            self.brush_size_control.value() * self.preview_scale
+            self.brush_size_control.value() * self.displayed_scale()
         )
 
     def step_brush_size(self, factor: float) -> None:
@@ -2663,17 +3008,28 @@ class SpikeGeneratorWindow(QMainWindow):
         else:
             self.statusBar().clearMessage()
 
-    def update_preview_resolution(self, *_args) -> None:
-        requested = int(self.preview_resolution_combo.currentData())
+    def set_preview_base(self, requested: int) -> None:
+        """
+        Build the preview image for a Preview resolution choice: the longest
+        side in pixels, or 0 for full resolution.
+        """
         max_side = max(self.base_full.shape[:2]) if requested == 0 else requested
         self.preview_base = resize_preview(self.base_full, max_side)
         self.preview_scale = self.preview_base.shape[1] / self.base_full.shape[1]
         self._original_image = to_qimage(self.preview_base)
         self._processed_image = None
+        self._preview_resolution = requested
+
+    def update_preview_resolution(self, *_args) -> None:
+        requested = int(self.preview_resolution_combo.currentData())
+        if requested == self._preview_resolution:
+            return
+        self.set_preview_base(requested)
+        # The viewer keeps the current image, and the view, until the new
+        # preview is ready; the original appears at once if it is showing.
         if self.show_original_button.isChecked():
             self.show_current_view()
         self.refresh_mask_overlay()
-        self.update_brush_size()
         self.schedule_preview()
 
     def update_show_original(self, checked: bool) -> None:

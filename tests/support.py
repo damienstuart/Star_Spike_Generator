@@ -47,9 +47,9 @@ from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
 
 
-# Full-resolution scene sizes (rows, columns). The default 1600 px preview
-# shows the small scene at full size and the large one at half size, so
-# tests run on both cover the preview-to-full-resolution mapping.
+# Full-resolution scene sizes (rows, columns). The default 2400 px preview
+# shows the small scene at full size and the large one at 3/4 size, so tests
+# run on both cover the preview-to-full-resolution mapping.
 SMALL_SCENE = (900, 1200)
 LARGE_SCENE = (2400, 3200)
 

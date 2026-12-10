@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QEvent, Qt
+from PyQt6.QtCore import QEvent, QPointF, Qt
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -13,14 +13,14 @@ from PyQt6.QtWidgets import (
     QSlider,
 )
 
-from support import LARGE_SCENE, SMALL_SCENE, line, qimage_rgb
+from support import LARGE_SCENE, SMALL_SCENE, line, qimage_rgb, ssg
 
-# Run a test with the preview at full size and at half size.
+# Run a test with the preview at full size and at 3/4 size.
 BOTH_PREVIEW_SCALES = pytest.mark.parametrize(
     "driver",
     [SMALL_SCENE, LARGE_SCENE],
     indirect=True,
-    ids=["preview-full-size", "preview-half-size"],
+    ids=["preview-full-size", "preview-reduced"],
 )
 
 
@@ -101,6 +101,222 @@ def test_control_panel_fits_the_expanded_mask_section(driver):
     assert viewport.width() >= panel.minimumSizeHint().width()
 
 
+# ----- saved settings -------------------------------------------------------------------
+
+# A value for every saved setting, each different from its default.
+CHANGED_SETTINGS = {
+    "min_diameter": 60.0,
+    "feather": 12.5,
+    "highlight": True,
+    "spike_count": 8,
+    "angle": 30.0,
+    "length": 250.0,
+    "alternate_length": 45.0,
+    "width": 1.5,
+    "strength": 1.2,
+    "preview_resolution": 1200,
+    "mask_mode": "include",
+    "brush_size": 80.0,
+    "show_mask_overlay": True,
+}
+
+
+def test_changed_settings_differ_from_every_default():
+    assert CHANGED_SETTINGS.keys() == ssg.DEFAULT_SETTINGS.keys()
+    for key, value in CHANGED_SETTINGS.items():
+        assert value != ssg.DEFAULT_SETTINGS[key], key
+
+
+def test_first_window_opens_with_the_defaults(driver):
+    window = driver.window
+    assert window.current_settings() == ssg.DEFAULT_SETTINGS
+    assert window.saved_settings == ssg.DEFAULT_SETTINGS
+    assert window.alternate_length_control.value() == 60.0
+    assert window.width_control.value() == 3.0
+    assert window.strength_control.value() == 0.75
+    assert window.preview_resolution_combo.currentData() == 2400
+
+
+def test_saved_settings_open_in_the_next_window(open_window, monkeypatch):
+    first = open_window(LARGE_SCENE)
+    first.window.apply_settings(CHANGED_SETTINGS)
+    first.window.save_settings_button.click()
+    first.process_events()
+    assert first.window.saved_settings == CHANGED_SETTINGS
+    assert first.window.statusBar().currentMessage() == "Settings saved."
+    # Changes after saving, and the mask and tool, are not saved.
+    first.window.width_control.setValue(7.0)
+    first.enable_mask()
+    first.window.brush_button.click()
+    first.process_events()
+    first.window.close()
+
+    preview_sizes = []
+    resize_preview = ssg.resize_preview
+
+    def counting_resize_preview(rgb, max_side=ssg.PREVIEW_MAX):
+        preview_sizes.append(max_side)
+        return resize_preview(rgb, max_side)
+
+    monkeypatch.setattr(ssg, "resize_preview", counting_resize_preview)
+    second = open_window(LARGE_SCENE)
+    window = second.window
+    assert window.current_settings() == CHANGED_SETTINGS
+    assert window.saved_settings == CHANGED_SETTINGS
+    # The first preview is built once, at the saved resolution.
+    assert preview_sizes == [1200]
+    assert max(window.preview_base.shape[:2]) == 1200
+    assert window.viewer.source_image.width() == window.preview_base.shape[1]
+    # Saved values reach everything that depends on them.
+    assert window.alternate_length_control.isEnabled()
+    assert window.viewer.mask_visible and window.viewer.include_mode
+    assert window.viewer.brush_diameter == pytest.approx(80.0 * window.preview_scale)
+    assert not window.mask_enabled_checkbox.isChecked()
+    assert not window.mask_section.is_expanded()
+    assert window.viewer.tool == "pan"
+
+
+def test_closing_without_saving_saves_nothing(open_window, settings_folder):
+    first = open_window()
+    first.window.apply_settings(CHANGED_SETTINGS)
+    first.process_events()
+    first.window.close()
+    assert not (settings_folder / "StarSpikeGenerator" / "settings.ini").exists()
+    assert open_window().window.current_settings() == ssg.DEFAULT_SETTINGS
+
+
+def test_settings_file_location(settings_folder):
+    store = ssg.settings_store()
+    expected = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    assert store.fileName() == str(expected)
+
+
+def test_unusable_saved_values_use_the_defaults(settings_folder, open_window):
+    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text(
+        "[General]\n"
+        "width=wide\n"
+        "angle=nan\n"
+        "spike_count=5\n"
+        "preview_resolution=1000\n"
+        "mask_mode=sideways\n"
+        "highlight=true\n"
+        "strength=1.25\n"
+        "length=5000\n"
+    )
+    expected = dict(
+        ssg.DEFAULT_SETTINGS, highlight=True, strength=1.25, length=5000.0
+    )
+    assert ssg.load_settings(ssg.settings_store()) == expected
+    # Values outside a control's range are clamped by the control.
+    window = open_window().window
+    assert window.length_control.value() == 600.0
+    assert window.current_settings() == dict(expected, length=600.0)
+
+
+def test_reset_to_defaults_keeps_the_painted_mask(driver):
+    window = driver.window
+    driver.enable_mask()
+    window.lasso_button.click()
+    driver.drag(SQUARE)
+    strokes, history = driver.mask_state()
+    window.apply_settings(CHANGED_SETTINGS)
+    window.show_original_button.setChecked(True)
+    window.reset_button.click()
+    driver.process_events()
+    assert window.current_settings() == ssg.DEFAULT_SETTINGS
+    assert not window.mask_enabled_checkbox.isChecked()
+    assert not window.mask_section.is_expanded()
+    assert window.viewer.tool == "pan"
+    assert not window.show_original_button.isChecked()
+    assert driver.mask_state() == (strokes, history)
+
+
+def test_reset_to_saved_restores_the_last_saved_settings(open_window):
+    ssg.save_settings(ssg.settings_store(), CHANGED_SETTINGS)
+    driver = open_window()
+    window = driver.window
+    driver.enable_mask()
+    window.lasso_button.click()
+    driver.drag(SQUARE)
+    strokes, history = driver.mask_state()
+    window.reset_button.click()
+    driver.process_events()
+    assert window.current_settings() == ssg.DEFAULT_SETTINGS
+    window.reset_saved_button.click()
+    driver.process_events()
+    assert window.current_settings() == CHANGED_SETTINGS
+    assert not window.mask_enabled_checkbox.isChecked()
+    assert driver.mask_state() == (strokes, history)
+
+    # Saving during the session moves what Reset to saved restores.
+    window.width_control.setValue(4.5)
+    window.save_settings_button.click()
+    window.width_control.setValue(8.0)
+    window.reset_saved_button.click()
+    driver.process_events()
+    assert window.current_settings() == dict(CHANGED_SETTINGS, width=4.5)
+    assert ssg.load_settings(ssg.settings_store()) == window.current_settings()
+
+
+def test_save_failure_is_reported(driver, monkeypatch):
+    window = driver.window
+    monkeypatch.setattr(ssg, "save_settings", lambda store, settings: False)
+    window.width_control.setValue(7.0)
+    window.save_settings_button.click()
+    driver.process_events()
+    assert window.saved_settings == ssg.DEFAULT_SETTINGS
+    assert window.statusBar().currentMessage().startswith("Could not save the settings")
+    assert any("Could not save the settings" in entry for entry in driver.siril.logs)
+
+
+def contrast_ratio(first, second) -> float:
+    """WCAG contrast ratio between two QColors."""
+
+    def luminance(color) -> float:
+        channels = []
+        for value in (color.redF(), color.greenF(), color.blueF()):
+            channels.append(
+                value / 12.92 if value <= 0.04045 else ((value + 0.055) / 1.055) ** 2.4
+            )
+        return 0.2126 * channels[0] + 0.7152 * channels[1] + 0.0722 * channels[2]
+
+    light, dark = sorted((luminance(first), luminance(second)), reverse=True)
+    return (light + 0.05) / (dark + 0.05)
+
+
+@pytest.mark.parametrize(
+    "window_rgb, text_rgba",
+    [((236, 236, 236), (0, 0, 0, 216)), ((50, 50, 50), (255, 255, 255, 216))],
+    ids=["light", "dark"],
+)
+def test_shortcut_hint_is_readable_in_light_and_dark_themes(
+    driver, qapp, window_rgb, text_rgba
+):
+    from PyQt6.QtGui import QColor, QPalette
+
+    original = qapp.palette()
+    themed = QPalette(original)
+    themed.setColor(QPalette.ColorRole.Window, QColor(*window_rgb))
+    themed.setColor(QPalette.ColorRole.WindowText, QColor(*text_rgba))
+    try:
+        qapp.setPalette(themed)
+        driver.process_events()
+        hint = driver.window.shortcut_hint.palette().color(QPalette.ColorRole.WindowText)
+        background = QColor(*window_rgb)
+        text = ssg.secondary_text_color(themed)
+        assert hint == text
+        ratio = contrast_ratio(hint, background)
+        # Readable, yet dimmer than the main text.
+        assert ratio >= 4.5
+        full_text = QColor(*text_rgba[:3])
+        assert ratio < contrast_ratio(full_text, background)
+    finally:
+        qapp.setPalette(original)
+        driver.process_events()
+
+
 # ----- spikes ------------------------------------------------------------------------
 
 
@@ -122,27 +338,6 @@ def test_highlight_tints_selected_stars_green(driver):
     window.highlight_checkbox.setChecked(True)
     driver.refresh_preview()
     assert strongly_green_pixels(window._processed_image) > 500
-
-
-def test_reset_restores_defaults_but_keeps_the_painted_mask(driver):
-    window = driver.window
-    driver.enable_mask()
-    window.lasso_button.click()
-    driver.drag(SQUARE)
-    strokes = window.mask_strokes
-    window.width_control.setValue(5.0)
-    window.min_diameter_control.setValue(15)
-    driver.select_combo_data(window.spike_count_combo, 8)
-    window.highlight_checkbox.setChecked(True)
-    window.reset_button.click()
-    driver.process_events()
-    assert window.width_control.value() == 2.0
-    assert window.min_diameter_control.value() == 100
-    assert window.spike_count_combo.currentData() == 4
-    assert not window.highlight_checkbox.isChecked()
-    assert not window.mask_enabled_checkbox.isChecked()
-    assert not window.mask_section.is_expanded()
-    assert window.mask_strokes == strokes
 
 
 # ----- mask: enabling --------------------------------------------------------------------
@@ -344,6 +539,311 @@ def test_an_earlier_brush_dot_survives_a_double_click(driver):
     assert driver.is_fitted() and driver.mask_state() == dotted
 
 
+def view_state(driver) -> tuple[float, tuple[float, float]]:
+    """
+    Screen pixels per full-resolution pixel, and the full-resolution point
+    at the center of the viewport.
+    """
+    viewer = driver.viewer
+    scale = driver.window.displayed_scale()
+    viewport = viewer.viewport()
+    center = viewer.canvas.mapFrom(
+        viewport, QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+    )
+    pixels_per_full = viewer.zoom * scale
+    return pixels_per_full, (
+        center.x() / pixels_per_full,
+        center.y() / pixels_per_full,
+    )
+
+
+def wait_for_preview_resolution(driver) -> None:
+    window = driver.window
+    assert driver.wait_until(
+        lambda: driver.viewer.source_image.width() == window.preview_base.shape[1]
+    ), "the new preview never appeared"
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+@pytest.mark.parametrize("show_original", [False, True], ids=["processed", "original"])
+@pytest.mark.parametrize("resolution", [1200, 0], ids=["lower", "full"])
+def test_changing_preview_resolution_keeps_the_zoomed_view(
+    driver, resolution, show_original
+):
+    window, viewer = driver.window, driver.viewer
+    driver.zoom_in(2.0)
+    viewer.horizontalScrollBar().setValue(int(viewer.horizontalScrollBar().maximum() * 0.3))
+    viewer.verticalScrollBar().setValue(int(viewer.verticalScrollBar().maximum() * 0.6))
+    window.show_original_button.setChecked(show_original)
+    driver.process_events()
+    magnification, center = view_state(driver)
+
+    driver.select_combo_data(window.preview_resolution_combo, resolution)
+    wait_for_preview_resolution(driver)
+    if not show_original:
+        driver.wait_for_processed_view()
+    new_magnification, new_center = view_state(driver)
+    assert not viewer.fit_mode
+    assert new_magnification == pytest.approx(magnification, rel=1e-9)
+    # Scroll positions are whole screen pixels.
+    tolerance = 1.0 / magnification
+    assert abs(new_center[0] - center[0]) <= tolerance
+    assert abs(new_center[1] - center[1]) <= tolerance
+    assert viewer.brush_diameter == pytest.approx(
+        window.brush_size_control.value() * window.preview_scale
+    )
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_magnification_beyond_the_zoom_limit_is_capped(driver):
+    window, viewer = driver.window, driver.viewer
+    driver.select_combo_data(window.preview_resolution_combo, 0)
+    wait_for_preview_resolution(driver)
+    driver.zoom_in(viewer.MAX_ZOOM)
+    # Away from the edges, so the lower magnification can keep the center.
+    for bar in (viewer.horizontalScrollBar(), viewer.verticalScrollBar()):
+        bar.setValue(bar.maximum() // 2)
+    driver.process_events()
+    _magnification, center = view_state(driver)
+    driver.select_combo_data(window.preview_resolution_combo, 1200)
+    wait_for_preview_resolution(driver)
+    assert viewer.zoom == viewer.MAX_ZOOM
+    magnification, new_center = view_state(driver)
+    tolerance = 1.0 / magnification
+    assert abs(new_center[0] - center[0]) <= tolerance
+    assert abs(new_center[1] - center[1]) <= tolerance
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_changing_preview_resolution_when_fitted_fits_the_new_preview(driver):
+    assert driver.is_fitted()
+    driver.select_combo_data(driver.window.preview_resolution_combo, 1200)
+    wait_for_preview_resolution(driver)
+    assert driver.is_fitted()
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_strokes_land_where_drawn_while_a_new_preview_renders(driver):
+    window, viewer = driver.window, driver.viewer
+    driver.enable_mask()
+    window.lasso_button.click()
+    shown_scale = window.displayed_scale()
+    driver.select_combo_data(window.preview_resolution_combo, 1200)
+    # Hold the new preview back, so the stroke is drawn on the old image.
+    window.timer.stop()
+    assert window.preview_scale != shown_scale
+    driver.drag(SQUARE)
+    tolerance = 0.5 / (viewer.zoom * shown_scale)
+    for (x, y), (stroke_x, stroke_y) in zip(SQUARE, window.mask_strokes[-1].points):
+        assert abs(stroke_x - x / shown_scale) <= tolerance
+        assert abs(stroke_y - y / shown_scale) <= tolerance
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_a_stroke_in_progress_continues_on_the_new_preview(driver):
+    from PyQt6.QtTest import QTest
+
+    window, viewer = driver.window, driver.viewer
+    driver.enable_mask()
+    window.brush_button.click()
+    viewport = viewer.viewport()
+    left, none = Qt.MouseButton.LeftButton, Qt.KeyboardModifier.NoModifier
+    old_scale = window.displayed_scale()
+    old_zoom = viewer.zoom
+    start, middle = (200.0, 200.0), (600.0, 300.0)  # old preview pixels
+    driver.select_combo_data(window.preview_resolution_combo, 1200)
+    window.timer.stop()
+    QTest.mousePress(viewport, left, none, driver.viewport_pos(*start))
+    QTest.mouseMove(viewport, driver.viewport_pos(*middle))
+    driver.process_events()
+    window.request_preview()
+    wait_for_preview_resolution(driver)
+    new_scale = window.displayed_scale()
+    end = (500.0, 450.0)  # new preview pixels
+    QTest.mouseMove(viewport, driver.viewport_pos(*end))
+    driver.process_events()
+    QTest.mouseRelease(viewport, left, none, driver.viewport_pos(*end))
+    driver.process_events()
+
+    stroke = window.mask_strokes[-1]
+    expected = [
+        (start[0] / old_scale, start[1] / old_scale),
+        (middle[0] / old_scale, middle[1] / old_scale),
+        (end[0] / new_scale, end[1] / new_scale),
+    ]
+    tolerance = 0.5 / min(old_zoom * old_scale, viewer.zoom * new_scale)
+    assert len(stroke.points) == 3
+    for (x, y), (stroke_x, stroke_y) in zip(expected, stroke.points):
+        assert abs(stroke_x - x) <= tolerance
+        assert abs(stroke_y - y) <= tolerance
+    assert stroke.diameter == window.brush_size_control.value()
+
+
+# ----- viewer: panning ------------------------------------------------------------------
+
+LEFT, MIDDLE = Qt.MouseButton.LeftButton, Qt.MouseButton.MiddleButton
+NO_KEY, PAN_KEY = Qt.KeyboardModifier.NoModifier, Qt.KeyboardModifier.ControlModifier
+CROSS = Qt.CursorShape.CrossCursor
+OPEN_HAND = Qt.CursorShape.OpenHandCursor
+CLOSED_HAND = Qt.CursorShape.ClosedHandCursor
+PRESS, MOVE, RELEASE = (
+    QEvent.Type.MouseButtonPress,
+    QEvent.Type.MouseMove,
+    QEvent.Type.MouseButtonRelease,
+)
+
+# These tests deliver mouse and key events straight to the widgets. QTest
+# would also update Qt's global keyboard-modifier state, so a pan key held in
+# one test would carry into later QTest mouse moves.
+
+
+def send_mouse(driver, event_type, pos, button=Qt.MouseButton.NoButton, modifiers=NO_KEY):
+    from PyQt6.QtGui import QMouseEvent
+    from PyQt6.QtWidgets import QApplication
+
+    viewport = driver.viewer.viewport()
+    held = button if event_type == PRESS else Qt.MouseButton.NoButton
+    event = QMouseEvent(
+        event_type,
+        QPointF(pos),
+        QPointF(viewport.mapToGlobal(pos)),
+        button,
+        held,
+        modifiers,
+    )
+    QApplication.sendEvent(viewport, event)
+    driver.process_events()
+
+
+def send_pan_key(driver, widget, event_type) -> None:
+    from PyQt6.QtGui import QKeyEvent
+    from PyQt6.QtWidgets import QApplication
+
+    modifiers = PAN_KEY if event_type == QEvent.Type.KeyPress else NO_KEY
+    QApplication.sendEvent(widget, QKeyEvent(event_type, Qt.Key.Key_Control, modifiers))
+    driver.process_events()
+
+
+def cursor_shape(driver):
+    return driver.viewer.viewport().cursor().shape()
+
+
+def select_tool(driver, tool: str) -> None:
+    driver.enable_mask()
+    buttons = {
+        "pan": driver.window.pan_button,
+        "lasso": driver.window.lasso_button,
+        "brush": driver.window.brush_button,
+    }
+    buttons[tool].click()
+    driver.process_events()
+
+
+@pytest.mark.parametrize(
+    "tool, button, modifier, cursor_after",
+    [
+        ("pan", LEFT, NO_KEY, OPEN_HAND),
+        ("lasso", MIDDLE, NO_KEY, CROSS),
+        ("brush", MIDDLE, NO_KEY, CROSS),
+        ("lasso", LEFT, PAN_KEY, OPEN_HAND),
+        ("brush", LEFT, PAN_KEY, OPEN_HAND),
+    ],
+    ids=["pan-tool", "lasso-middle", "brush-middle", "lasso-pan-key", "brush-pan-key"],
+)
+def test_drag_pans_without_painting(driver, tool, button, modifier, cursor_after):
+    viewer = driver.viewer
+    select_tool(driver, tool)
+    driver.zoom_in(3.0)
+    for bar in (viewer.horizontalScrollBar(), viewer.verticalScrollBar()):
+        bar.setValue(bar.maximum() // 2)
+    before = driver.mask_state()
+    start_h = viewer.horizontalScrollBar().value()
+    start_v = viewer.verticalScrollBar().value()
+    send_mouse(driver, PRESS, driver.near_center(), button, modifier)
+    assert cursor_shape(driver) == CLOSED_HAND
+    assert viewer._hover is None
+    for step in (1, 2, 3):
+        send_mouse(driver, MOVE, driver.near_center(-20 * step, -15 * step), modifiers=modifier)
+    send_mouse(driver, RELEASE, driver.near_center(-60, -45), button, modifier)
+    assert viewer.horizontalScrollBar().value() == start_h + 60
+    assert viewer.verticalScrollBar().value() == start_v + 45
+    assert driver.mask_state() == before
+    assert cursor_shape(driver) == cursor_after
+
+
+@pytest.mark.parametrize("tool", ["lasso", "brush"])
+def test_pan_key_shows_the_pan_hand_over_the_lasso_and_brush(driver, tool):
+    window, viewer = driver.window, driver.viewer
+    driver.activate()
+    select_tool(driver, tool)
+    send_mouse(driver, MOVE, driver.near_center())
+    assert cursor_shape(driver) == CROSS
+    assert (viewer._hover is not None) == (tool == "brush")
+
+    send_pan_key(driver, window, QEvent.Type.KeyPress)
+    assert cursor_shape(driver) == OPEN_HAND
+    assert viewer._hover is None  # the brush outline is hidden
+
+    send_pan_key(driver, window, QEvent.Type.KeyRelease)
+    assert cursor_shape(driver) == CROSS
+    assert (viewer._hover is not None) == (tool == "brush")
+
+
+def test_pan_key_reaches_the_viewer_from_any_focused_control(driver):
+    window = driver.window
+    driver.activate()
+    select_tool(driver, "brush")
+    spin = window.width_control.spin
+    spin.setFocus()
+    driver.process_events()
+    send_pan_key(driver, spin, QEvent.Type.KeyPress)
+    assert cursor_shape(driver) == OPEN_HAND
+    send_pan_key(driver, spin, QEvent.Type.KeyRelease)
+    assert cursor_shape(driver) == CROSS
+
+
+def test_pan_key_released_in_another_window_is_noticed(driver):
+    from PyQt6.QtWidgets import QApplication
+
+    window = driver.window
+    driver.activate()
+    select_tool(driver, "lasso")
+    send_pan_key(driver, window, QEvent.Type.KeyPress)
+    assert cursor_shape(driver) == OPEN_HAND
+    # Cmd+Tab: the window loses focus before the key is released.
+    QApplication.sendEvent(window, QEvent(QEvent.Type.WindowDeactivate))
+    driver.process_events()
+    assert cursor_shape(driver) == CROSS
+    # Pressed while another window had focus: the next mouse move notices.
+    send_mouse(driver, MOVE, driver.near_center(), modifiers=PAN_KEY)
+    assert cursor_shape(driver) == OPEN_HAND
+    send_mouse(driver, MOVE, driver.near_center(5, 5))
+    assert cursor_shape(driver) == CROSS
+
+
+def test_pan_key_pressed_during_a_stroke_lets_it_finish(driver):
+    window, viewer = driver.window, driver.viewer
+    driver.activate()
+    select_tool(driver, "brush")
+    points = [(100.0, 100.0), (300.0, 150.0), (500.0, 250.0)]
+    send_mouse(driver, PRESS, driver.viewport_pos(*points[0]), LEFT)
+    send_mouse(driver, MOVE, driver.viewport_pos(*points[1]))
+    send_pan_key(driver, window, QEvent.Type.KeyPress)
+    # The stroke keeps painting with its crosshair and brush outline.
+    assert cursor_shape(driver) == CROSS
+    assert viewer._hover is not None
+    send_mouse(driver, MOVE, driver.viewport_pos(*points[2]), modifiers=PAN_KEY)
+    send_mouse(driver, RELEASE, driver.viewport_pos(*points[2]), LEFT, PAN_KEY)
+    assert len(window.mask_strokes) == 1
+    assert len(window.mask_strokes[0].points) == 3
+    # With the key still held, the next drag pans.
+    assert cursor_shape(driver) == OPEN_HAND
+    assert viewer._hover is None
+    send_pan_key(driver, window, QEvent.Type.KeyRelease)
+    assert cursor_shape(driver) == CROSS
+    assert viewer._hover is not None
+
+
 # ----- Space shows the original -----------------------------------------------------------
 
 
@@ -459,6 +959,14 @@ def test_push_returns_masked_pixels_bit_identical(driver):
     assert changed[:, width // 2 + 5 :].sum() > 1000
     assert driver.siril.undo_labels == ["Star spikes"]
     assert [kind for kind, _text in driver.messages] == ["information"]
+
+
+def test_push_does_not_save_the_settings(driver, settings_folder):
+    window = driver.window
+    window.width_control.setValue(1.5)
+    push(driver)
+    assert not (settings_folder / "StarSpikeGenerator" / "settings.ini").exists()
+    assert window.saved_settings == ssg.DEFAULT_SETTINGS
 
 
 def test_push_with_the_mask_off_adds_spikes_everywhere(driver):
