@@ -509,35 +509,96 @@ def spike_width_gain(width: float) -> float:
     return 1.0 / max(float(widened.max()), 1e-6)
 
 
+# Sample spacing of spike cross profiles, in working pixels. Profiles are
+# read by rounding to the nearest sample; along an axis-aligned line every
+# pixel has the same offset, so this rounding error does not average out and
+# must stay small.
+SPIKE_PROFILE_STEP = 0.002
+
+
+def pixel_footprint(theta: float) -> tuple[float, float]:
+    """
+    Widths of the two boxes whose convolution is a unit square pixel's
+    footprint seen across a line at angle ``theta`` (radians): a trapezoid
+    spanning |cos θ| + |sin θ| pixels. Returned largest first.
+    """
+    cos_width = abs(float(np.cos(theta)))
+    sin_width = abs(float(np.sin(theta)))
+    return max(cos_width, sin_width), min(cos_width, sin_width)
+
+
+def spike_cross_extent(line_width: float, sigma: float, theta: float = 0.0) -> float:
+    """Distance from a line's center, in working pixels, where its profile ends."""
+    wide, narrow = pixel_footprint(theta)
+    return 0.5 * float(line_width) + 0.5 * (wide + narrow) + 3.0 * max(float(sigma), 1e-3)
+
+
 def spike_cross_profile(
-    line_width: float, sigma: float
+    line_width: float,
+    sigma: float,
+    theta: float = 0.0,
+    extent: float | None = None,
+    step: float = SPIKE_PROFILE_STEP,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Brightness across a spike line by distance from its center line, in
-    working pixels.
+    Brightness across a spike line at angle ``theta`` (radians) by distance
+    from its center line, in working pixels, sampled every ``step`` pixels
+    from 0 to ``extent`` (by default ``spike_cross_extent``).
 
-    The line is ``line_width`` pixels wide, widened by a Gaussian of
-    ``sigma`` pixels and averaged over each pixel's area, so thin and
-    sub-pixel lines stay smooth at every angle. The profile integrates to
-    ``line_width``: a line carries the same light however wide it is drawn.
+    The line is ``line_width`` pixels wide and widened by a Gaussian of
+    ``sigma`` pixels. Each pixel gets the line's average over the pixel's
+    area, using the pixel's true footprint across the line at this angle.
+    The pixels a line crosses therefore share exactly its light, so thin and
+    sub-pixel lines carry the same light at every angle and position. The
+    profile integrates to ``line_width``: a line carries the same light
+    however wide it is drawn.
     """
     sigma = max(float(sigma), 1e-3)
     half_line = 0.5 * float(line_width)
-    half_pixel = 0.5
-    extent = half_line + half_pixel + 3.0 * sigma
-    offsets = np.linspace(0.0, extent, max(int(extent / 0.02), 2) + 1)
+    wide, narrow = pixel_footprint(theta)
+    if extent is None:
+        extent = spike_cross_extent(line_width, sigma, theta)
+    offsets = np.linspace(0.0, extent, max(int(extent / step), 2) + 1)
 
-    def cdf_integral(t: np.ndarray) -> np.ndarray:
-        # Antiderivative of the Gaussian's cumulative distribution.
+    gaussian_peak = 1.0 / np.sqrt(2.0 * np.pi)
+
+    def gaussian_antiderivative_2(t: np.ndarray) -> np.ndarray:
+        # Second antiderivative of the Gaussian density.
         z = t / sigma
-        return t * ndtr(z) + sigma * np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
+        return t * ndtr(z) + sigma * gaussian_peak * np.exp(-0.5 * z * z)
 
-    values = (
-        cdf_integral(offsets + half_line + half_pixel)
-        - cdf_integral(offsets + half_line - half_pixel)
-        - cdf_integral(offsets - half_line + half_pixel)
-        + cdf_integral(offsets - half_line - half_pixel)
-    )
+    def gaussian_antiderivative_3(t: np.ndarray) -> np.ndarray:
+        # Third antiderivative of the Gaussian density.
+        z = t / sigma
+        return 0.5 * (
+            (t * t + sigma * sigma) * ndtr(z)
+            + t * sigma * gaussian_peak * np.exp(-0.5 * z * z)
+        )
+
+    # The line (a box), the pixel footprint (one or two boxes, normalized to
+    # unit area) and the Gaussian, convolved: alternating sums of the
+    # Gaussian's antiderivatives at the box edges.
+    signs = (1.0, -1.0)
+    values = np.zeros_like(offsets)
+    if narrow < 1e-4:
+        # Axis-aligned line: the footprint is a single box.
+        for line_sign in signs:
+            for wide_sign in signs:
+                values += line_sign * wide_sign * gaussian_antiderivative_2(
+                    offsets + line_sign * half_line + wide_sign * 0.5 * wide
+                )
+        values /= wide
+    else:
+        for line_sign in signs:
+            for wide_sign in signs:
+                for narrow_sign in signs:
+                    values += line_sign * wide_sign * narrow_sign * gaussian_antiderivative_3(
+                        offsets
+                        + line_sign * half_line
+                        + wide_sign * 0.5 * wide
+                        + narrow_sign * 0.5 * narrow
+                    )
+        values /= wide * narrow
     # Lower the profile so it reaches zero at its edge without a visible
     # step, then restore its total light.
     values = np.clip(values - values[-1], 0.0, None)
@@ -546,6 +607,62 @@ def spike_cross_profile(
     if total > 0.0:
         values *= float(line_width) / total
     return offsets, values
+
+
+def overlap_width(offsets: np.ndarray, values: np.ndarray) -> float:
+    """
+    Effective width of a symmetric line profile for overlap losses.
+
+    ``values`` sample the profile G from its center line outward at
+    ``offsets``. Returns the integral of min(G(u), G(v)) over the plane for G
+    scaled to unit light. Two such lines of equal brightness crossing at
+    angle phi lose overlap_width / sin(phi) of light when combined by taking
+    the brighter value, so the loss is proportional to this width.
+    """
+    spacing = float(offsets[1] - offsets[0])
+    # Both sides of the profile, brightest first.
+    samples = np.sort(np.concatenate([values[:0:-1], values]))[::-1]
+    # Layer cake: at each brightness level, the squared width of the part of
+    # the profile above it.
+    drops = samples - np.append(samples[1:], 0.0)
+    widths = np.arange(1, samples.size + 1) * spacing
+    light = spacing * float(samples.sum())
+    return float((widths * widths * drops).sum() / max(light, 1e-12))
+
+
+def preview_overlap_gain(
+    render_scale: float,
+    width: float,
+    arm_angles: np.ndarray,
+    preview_offsets: np.ndarray,
+    preview_profiles: list[np.ndarray],
+) -> float:
+    """
+    Share of the light dropped where spikes overlap that a reduced preview
+    adds back.
+
+    Where spikes of different stars cross, combining them by the brighter
+    value drops the dimmer spike's light over the area where the lines
+    overlap, and that area grows with the line width. A reduced preview
+    draws thin lines wider than they are at full resolution (a line cannot
+    be narrower than a preview pixel), so it would drop more light than the
+    full-resolution result. Adding back this share of the dropped light
+    scales the loss to the full-resolution amount.
+
+    The gain is 0 at full resolution and close to 0 for lines wide enough
+    to be resolved in the preview. ``preview_profiles`` are the arms' cross
+    profiles at the preview scale, sampled at ``preview_offsets``.
+    """
+    if render_scale >= 1.0:
+        return 0.0
+    width_ratios = []
+    for theta, preview_values in zip(arm_angles, preview_profiles):
+        full_offsets, full_values = spike_cross_profile(1.0, width, theta, step=0.01)
+        full_width = overlap_width(full_offsets, full_values)
+        # Preview width converted to full-resolution pixels.
+        preview_width = overlap_width(preview_offsets, preview_values) / render_scale
+        width_ratios.append(full_width / max(preview_width, 1e-12))
+    return float(np.clip(1.0 - np.mean(width_ratios), 0.0, 1.0))
 
 
 def strip_pixels(
@@ -690,8 +807,10 @@ def draw_point_emitter_spikes(
     ``length`` and ``width`` are in full-resolution pixels. ``render_scale``
     is the number of working-resolution pixels per full-resolution pixel.
     Below full resolution each line carries the light that the
-    full-resolution line contributes to the same area, so a reduced preview
-    matches the full-resolution result averaged down to the preview size.
+    full-resolution line contributes to the same area, and where spikes of
+    different stars overlap, part of the dimmer spike's light is added back
+    (see ``preview_overlap_gain``). A reduced preview therefore matches the
+    full-resolution result averaged down to the preview size.
     """
     height, image_width, channels = shape
     canvas = np.zeros(shape, dtype=np.float32)
@@ -743,13 +862,26 @@ def draw_point_emitter_spikes(
 
     # A full-resolution line is one full-resolution pixel wide; its width
     # setting is a fixed optical blur, entirely independent of star size.
-    cross_offsets, cross_values = spike_cross_profile(
-        render_scale, width * render_scale
+    # A pixel's footprint across a line depends on the line's angle, so each
+    # arm direction gets its own cross profile. All stars share the same arm
+    # directions; the profiles share one offset grid, sized for the widest.
+    line_width = render_scale
+    sigma = width * render_scale
+    half_width = max(
+        spike_cross_extent(line_width, sigma, theta) for theta in arm_angles
     )
-    half_width = float(cross_offsets[-1])
-    # Lookup tables indexed by rounding; the trailing zero entry covers
+    cross_rows = []
+    for theta in arm_angles:
+        cross_offsets, cross_values = spike_cross_profile(
+            line_width, sigma, theta, extent=half_width
+        )
+        cross_rows.append(cross_values)
+    # Lookup tables indexed by rounding, one row per arm direction (arm index
+    # modulo arm_count); the trailing zero entry of each row covers
     # everything past the end of the profile or the arm tip.
-    cross_table = np.append(cross_values, 0.0).astype(np.float32)
+    cross_table = np.pad(np.array(cross_rows), ((0, 0), (0, 1))).astype(np.float32)
+    cross_stride = cross_table.shape[1]
+    cross_flat = cross_table.reshape(-1)
     cross_steps_per_pixel = np.float32(
         (cross_offsets.size - 1) / max(half_width, 1e-6)
     )
@@ -759,6 +891,19 @@ def draw_point_emitter_spikes(
     # cross-section, so the arms join in a round junction the width of a
     # single line.
     along_start = -half_width
+
+    # Reduced previews add back part of the light dropped where spikes of
+    # different stars overlap. A star's own arms overlap only within
+    # junction_radius of its center; there they keep taking the brighter
+    # value, so the junction stays as bright as a single arm.
+    overlap_gain = preview_overlap_gain(
+        render_scale, width, arm_angles, cross_offsets, cross_rows
+    )
+    if overlap_gain > 0.0:
+        arm_spacing = 2.0 * np.pi / arm_count
+        junction_radius = 2.0 * half_width / np.sin(min(arm_spacing, 0.5 * np.pi))
+        pixel_count = height * image_width
+        overlap_light = np.zeros((pixel_count, channels), dtype=np.float32)
 
     # Rasterize in batches of whole arms with bounded pixel counts.
     arm_area = (arm_length - along_start + 2.0) * (2.0 * half_width + 2.0)
@@ -778,17 +923,25 @@ def draw_point_emitter_spikes(
         )
         if arm.size == 0:
             continue
+        # Start of each pixel's cross profile row in the flattened table.
+        profile_start = batch[arm] % arm_count
+        profile_start *= cross_stride
         across *= cross_steps_per_pixel
         across += 0.5
-        cross_index = np.minimum(across, cross_table.size - 1).astype(np.intp)
-        level = cross_table[cross_index]
+        cross_index = np.minimum(across, cross_stride - 1).astype(np.intp)
+        level = cross_flat[profile_start + cross_index]
         # Rounded cap: behind the center, light falls off with distance the
         # same way it does across the line.
         behind = np.flatnonzero(along < 0.0)
+        cap_start = profile_start[behind]
         cap_index = np.minimum(
-            -along[behind] * cross_steps_per_pixel + 0.5, cross_table.size - 1
+            -along[behind] * cross_steps_per_pixel + 0.5, cross_stride - 1
         ).astype(np.intp)
-        level[behind] *= cross_table[cap_index] / max(float(cross_table[0]), 1e-12)
+        level[behind] *= cross_flat[cap_start + cap_index] / np.maximum(
+            cross_flat[cap_start], np.float32(1e-12)
+        )
+        if overlap_gain > 0.0:
+            beyond_junction = along >= junction_radius
         # Fraction of the arm length, in falloff table steps; the cap uses
         # the center value.
         falloff_steps = (SPIKE_FALLOFF_STEPS / arm_length[batch]).astype(np.float32)
@@ -797,8 +950,18 @@ def draw_point_emitter_spikes(
         along += 0.5
         falloff_index = np.minimum(along, falloff_last).astype(np.intp)
         level *= falloff_table[falloff_index]
-        pixel_index *= channels
         star_color = colors[arm_star[batch][arm]]
+        if overlap_gain > 0.0:
+            # Total light per pixel from arm sections beyond their star's
+            # junction.
+            overlap_level = np.where(beyond_junction, level, np.float32(0.0))
+            for channel in range(channels):
+                overlap_light[:, channel] += np.bincount(
+                    pixel_index,
+                    weights=overlap_level * star_color[:, channel],
+                    minlength=pixel_count,
+                )
+        pixel_index *= channels
         for channel in range(channels):
             np.maximum.at(
                 canvas_values,
@@ -806,6 +969,13 @@ def draw_point_emitter_spikes(
                 level * star_color[:, channel],
             )
 
+    if overlap_gain > 0.0:
+        # Brightest value plus the gain times the overlapping light it left
+        # out.
+        brightest = canvas.reshape(pixel_count, channels)
+        overlap_light -= brightest
+        np.maximum(overlap_light, 0.0, out=overlap_light)
+        brightest += np.float32(overlap_gain) * overlap_light
     return np.clip(canvas, 0.0, 1.0)
 
 
@@ -862,8 +1032,10 @@ def render_spikes(
     )
     spike_rgb = np.clip(spike_rgb * strength, 0.0, 1.0)
 
-    # Screen blend: 1 - (1 - base) * (1 - spikes)
-    result = 1.0 - (1.0 - base_rgb) * (1.0 - spike_rgb)
+    # Screen blend, 1 - (1 - base) * (1 - spikes), in the equivalent form
+    # base + spikes * (1 - base), which returns base exactly where there are
+    # no spikes.
+    result = base_rgb + spike_rgb * (1.0 - base_rgb)
     # Protect only the exact center pixel. The spike lines still run underneath
     # and visibly meet the stellar core without creating a large artificial gap.
     for cy, cx, *_rest in emitters:

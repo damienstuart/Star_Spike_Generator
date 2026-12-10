@@ -110,6 +110,25 @@ without discarding them.
 
 The mask shortcuts work while the mask is enabled.
 
+## Running the tests
+
+The tests run outside Siril. They use a stand-in for `sirilpy` and render Qt
+offscreen, so they need neither Siril nor a display.
+
+```bash
+python3 -m venv .venv
+.venv/bin/pip install -r tests/requirements.txt
+.venv/bin/python -m pytest tests
+```
+
+- `tests/test_processing.py` covers star selection, spike geometry and
+  brightness, masks, and image handling.
+- `tests/test_window.py` operates the window with simulated mouse and keyboard
+  input: settings, mask editing, double-click to fit, Space, and pushing to
+  Siril.
+
+Tests marked as expected failures (xfail) document known limitations.
+
 ## Credits
 
 Based on Aster (Star Cosmetic Enhancement) by Panagiotis Stefos, licensed
