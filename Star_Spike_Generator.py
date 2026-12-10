@@ -1,0 +1,2647 @@
+#!/usr/bin/env python3
+"""
+Star Spike Generator for Siril 1.4.x
+====================================
+
+Adds diffraction spikes to the stars of a stretched, stars-only image, with a
+live preview, and pushes the result straight back to Siril.
+
+Features:
+  * 4, 6 or 8 spikes per star, with a separate length for alternating spikes
+    in 6- and 8-spike patterns. Spikes are equally bright at every angle and
+    meet at the star no brighter than a single spike.
+  * Stars are detected once on the full-resolution image. Every star at least
+    the minimum diameter gets full spikes, and smaller stars within the cutoff
+    feather fade in. Every preview resolution selects the same stars, with the
+    same spike brightness, as the pushed result.
+  * Spike length follows each star's size; spike color and brightness follow
+    the star's own color and brightness.
+  * Optional mask painted with a lasso or a resizable brush (add or erase),
+    in exclude or include mode, with undo.
+  * Preview with wheel zoom, panning and double-click to fit. Hold Space to
+    compare with the original image.
+  * Pixels the spikes do not touch are returned to Siril bit-identical.
+
+Install: put this file in a folder listed under Preferences -> Scripts in Siril,
+refresh the scripts list, then run it from the Scripts menu.
+
+Version:  1.0.0
+Author:   Damien Stuart
+License:  GPL-3.0-or-later
+Requires: Siril >= 1.4.0 with sirilpy (scipy and PyQt6 are installed on first run)
+
+Credits: based on Aster (Star Cosmetic Enhancement) by Panagiotis Stefos,
+GPL-3.0-or-later. Star detection and measurement, the spike shape and the
+overall application structure come from Aster.
+
+Copyright (C) 2026 Damien Stuart
+Portions copyright (C) Panagiotis Stefos
+
+This program is free software: you can redistribute it and/or modify it under
+the terms of the GNU General Public License as published by the Free Software
+Foundation, either version 3 of the License, or (at your option) any later
+version. It is distributed in the hope that it will be useful, but WITHOUT ANY
+WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS FOR A
+PARTICULAR PURPOSE. See the GNU General Public License (LICENSE) for details.
+"""
+
+from __future__ import annotations
+
+import sys
+import threading
+import traceback
+from dataclasses import dataclass
+
+import numpy as np
+import sirilpy as s
+
+s.ensure_installed("scipy", "PyQt6")
+
+from scipy import ndimage as ndi
+from scipy.special import ndtr
+from PyQt6.QtCore import (
+    QEvent,
+    QPoint,
+    QPointF,
+    QRect,
+    QRectF,
+    Qt,
+    QThread,
+    QTimer,
+    pyqtSignal,
+)
+from PyQt6.QtGui import (
+    QColor,
+    QImage,
+    QKeySequence,
+    QPainter,
+    QPainterPath,
+    QPainterPathStroker,
+    QPen,
+    QPolygonF,
+    QShortcut,
+)
+from PyQt6.QtWidgets import (
+    QApplication,
+    QButtonGroup,
+    QCheckBox,
+    QComboBox,
+    QDoubleSpinBox,
+    QFormLayout,
+    QFrame,
+    QHBoxLayout,
+    QLabel,
+    QMainWindow,
+    QMessageBox,
+    QPushButton,
+    QScrollArea,
+    QSlider,
+    QToolButton,
+    QVBoxLayout,
+    QWidget,
+)
+
+
+APP_TITLE = "Star Spike Generator"
+APP_VERSION = "1.0.0"
+APP_AUTHOR = "Damien Stuart"
+PREVIEW_MAX = 1600
+SPIKE_COUNTS = (4, 6, 8)
+DEFAULT_SPIKE_COUNT = 4
+# Spike counts that expose the alternate-length control.
+ALTERNATING_SPIKE_COUNTS = (6, 8)
+DEFAULT_BRUSH_SIZE = 120  # full-resolution pixels
+BRUSH_SIZE_STEP = 1.25  # factor applied by the [ and ] shortcuts
+
+
+@dataclass
+class ImageScale:
+    black: float
+    white: float
+    original_dtype: np.dtype
+    input_clipped: bool = False
+
+
+def canonical_hwc(data: np.ndarray) -> tuple[np.ndarray, str]:
+    """Return image in H×W×C form and remember the original layout."""
+    arr = np.asarray(data)
+
+    if arr.ndim == 2:
+        return arr[..., None], "HW"
+
+    if arr.ndim != 3:
+        raise ValueError(f"Unsupported image shape: {arr.shape}")
+
+    # Siril normally exposes H×W×C. This fallback also accepts C×H×W.
+    if arr.shape[-1] in (1, 3, 4):
+        return arr, "HWC"
+    if arr.shape[0] in (1, 3, 4):
+        return np.moveaxis(arr, 0, -1), "CHW"
+
+    raise ValueError(f"Cannot determine channel axis for image shape: {arr.shape}")
+
+
+def restore_layout(data_hwc: np.ndarray, layout: str) -> np.ndarray:
+    if layout == "HW":
+        return data_hwc[..., 0]
+    if layout == "CHW":
+        return np.moveaxis(data_hwc, -1, 0)
+    return data_hwc
+
+
+def normalize_image(data_hwc: np.ndarray) -> tuple[np.ndarray, ImageScale]:
+    """
+    Convert linearly to float32 in Siril's 0..1 working range.
+
+    No histogram stretch, percentile rescaling, gamma, or automatic black-point
+    adjustment is applied. Float images are expected to use Siril's normal 0..1
+    pixel range; 16-bit integer images are divided by their dtype maximum.
+
+    Float values outside 0..1 are clipped for processing only — the final
+    result is composited as a delta onto the original data, so out-of-range
+    pixels the effect does not touch are preserved exactly.
+    """
+    arr = data_hwc.astype(np.float32, copy=False)
+    dtype = data_hwc.dtype
+
+    finite = np.isfinite(arr)
+    if not finite.any():
+        raise ValueError("The loaded image contains no finite pixels.")
+
+    input_clipped = False
+    if np.issubdtype(dtype, np.integer):
+        black = 0.0
+        white = float(np.iinfo(dtype).max)
+    else:
+        black = 0.0
+        white = 1.0
+        finite_values = arr[finite]
+        input_clipped = bool(
+            float(finite_values.min()) < 0.0 or float(finite_values.max()) > 1.0
+        )
+
+    norm = np.nan_to_num((arr - black) / (white - black), nan=0.0, posinf=1.0, neginf=0.0)
+    norm = np.clip(norm, 0.0, 1.0)
+    return norm.astype(np.float32), ImageScale(black, white, dtype, input_clipped)
+
+
+def apply_effect_delta(
+    raw_hwc: np.ndarray,
+    base_norm: np.ndarray,
+    result_norm: np.ndarray,
+    scale: ImageScale,
+) -> np.ndarray:
+    """
+    Composite the effect onto the original data as an additive delta.
+
+    The screen blend only brightens, so ``result - base`` is non-negative and
+    pixels the effect did not touch get a delta of exactly zero — they are
+    returned bit-identical to the input, including float values outside 0..1.
+    """
+    delta = np.clip(result_norm - base_norm, 0.0, 1.0) * (scale.white - scale.black)
+    out = raw_hwc + delta
+    if np.issubdtype(scale.original_dtype, np.integer):
+        info = np.iinfo(scale.original_dtype)
+        out = np.clip(np.rint(out), info.min, info.max)
+    else:
+        # Cap effect additions at the nominal white point without pulling
+        # down data that was already above it.
+        out = np.minimum(out, np.maximum(raw_hwc, scale.white))
+    return out.astype(scale.original_dtype)
+
+
+def luminance(rgb: np.ndarray) -> np.ndarray:
+    if rgb.shape[2] == 1:
+        return rgb[..., 0]
+    return (
+        0.2126 * rgb[..., 0]
+        + 0.7152 * rgb[..., 1]
+        + 0.0722 * rgb[..., 2]
+    ).astype(np.float32)
+
+
+def sample_indices(full_size: int, working_size: int) -> np.ndarray:
+    """
+    Nearest full-resolution index for each working-resolution index, using
+    the same corner-aligned mapping as ``ndi.zoom`` in ``resize_preview``.
+    """
+    step = (full_size - 1) / max(working_size - 1, 1)
+    return np.rint(np.arange(working_size) * step).astype(np.intp)
+
+
+def coordinate_factor(full_size: int, working_size: int) -> float:
+    """Multiplier from full-resolution to working-resolution coordinates."""
+    if full_size <= 1:
+        return 1.0
+    return (working_size - 1) / (full_size - 1)
+
+
+# Per-star spike source data that does not depend on any control value:
+# (center row, center column, normalized peak level, unit color).
+EmitterGeometry = tuple[float, float, float, np.ndarray]
+
+
+class StarCatalog:
+    """
+    Star detection performed once on the full-resolution image.
+
+    Detection depends only on the image, so it is computed a single time and
+    reused at every resolution. Minimum star diameter and Cutoff feather are
+    always measured in full-resolution pixels, which makes every preview
+    resolution select exactly the same stars as the full-resolution push.
+
+    The catalog is used only from the worker thread, so its caches need no
+    locking.
+    """
+
+    def __init__(self, rgb: np.ndarray):
+        self.rgb = rgb
+        lum = luminance(rgb)
+
+        # Estimate background and noise robustly.
+        self.background = float(np.median(lum))
+        mad = float(np.median(np.abs(lum - self.background)))
+        sigma = max(1.4826 * mad, 1e-6)
+
+        # Fixed robust detection threshold. Star-size selection is controlled
+        # by Minimum star diameter and Cutoff feather.
+        threshold = self.background + 3.5 * sigma
+        threshold = max(threshold, float(np.percentile(lum, 82.0)))
+
+        candidates = lum > threshold
+        del lum
+        candidates = ndi.binary_opening(
+            candidates, structure=np.ones((2, 2), dtype=bool)
+        )
+        candidates = ndi.binary_dilation(candidates, iterations=1)
+
+        self.labels, self.count = ndi.label(candidates)
+        areas = np.bincount(self.labels.ravel(), minlength=self.count + 1)
+        # Equivalent diameter per label in full-resolution pixels. Index 0 is
+        # the background and is never selected.
+        self.diameters = 2.0 * np.sqrt(areas / np.pi)
+        self.objects = ndi.find_objects(self.labels)
+
+        self._scaled_labels: tuple[tuple[int, int], np.ndarray] | None = None
+        self._emitter_geometry: dict[int, EmitterGeometry | None] = {}
+
+    @property
+    def shape(self) -> tuple[int, int]:
+        return self.labels.shape
+
+    def selection_weights(
+        self, min_diameter: float, feather: float
+    ) -> np.ndarray:
+        """
+        Per-label weights from equivalent diameter. Every star at least
+        ``min_diameter`` across gets the full effect; stars up to ``feather``
+        pixels smaller fade in smoothly instead of switching abruptly on.
+        """
+        high = max(float(min_diameter), 1e-6)
+        low = max(0.0, high - max(float(feather), 0.1))
+        high = max(high, low + 1e-6)
+        t = np.clip((self.diameters - low) / (high - low), 0.0, 1.0)
+        weights = t * t * (3.0 - 2.0 * t)  # smoothstep
+        weights[0] = 0.0
+        return weights
+
+    def label_map(self, shape: tuple[int, int]) -> np.ndarray:
+        """Label map at the requested resolution (nearest-neighbor)."""
+        shape = (int(shape[0]), int(shape[1]))
+        if shape == self.shape:
+            return self.labels
+        if self._scaled_labels is None or self._scaled_labels[0] != shape:
+            rows = sample_indices(self.shape[0], shape[0])
+            cols = sample_indices(self.shape[1], shape[1])
+            self._scaled_labels = (shape, self.labels[np.ix_(rows, cols)])
+        return self._scaled_labels[1]
+
+    def pixel_selection(
+        self, weights: np.ndarray, shape: tuple[int, int]
+    ) -> np.ndarray:
+        """Per-pixel selection weight at the requested resolution."""
+        selection = weights.astype(np.float32)[self.label_map(shape)]
+        return ndi.maximum_filter(selection, size=3, mode="nearest")
+
+    def emitters(
+        self, weights: np.ndarray, shape: tuple[int, int]
+    ) -> list[tuple[float, float, float, np.ndarray, float, float]]:
+        """
+        One point emitter per selected star, positioned in working-resolution
+        coordinates. Diameters stay in full-resolution pixels; the spike
+        renderer only uses them relative to the largest selected star.
+        """
+        selected_ids = np.flatnonzero(weights > 1e-4)
+        selected_ids = selected_ids[selected_ids != 0]
+        row_factor = coordinate_factor(self.shape[0], shape[0])
+        col_factor = coordinate_factor(self.shape[1], shape[1])
+        emitters = []
+        for component_id in selected_ids:
+            geometry = self._geometry(int(component_id))
+            if geometry is None:
+                continue
+            cy, cx, peak_level, unit_color = geometry
+            weight = float(weights[component_id])
+            brightness = peak_level * weight
+            emitters.append(
+                (
+                    cy * row_factor,
+                    cx * col_factor,
+                    brightness,
+                    np.clip(unit_color * brightness, 0.0, 1.0),
+                    float(self.diameters[component_id]),
+                    weight,
+                )
+            )
+        return emitters
+
+    def _geometry(self, component_id: int) -> EmitterGeometry | None:
+        """Spike origin, peak and color for one star, computed on first use."""
+        if component_id in self._emitter_geometry:
+            return self._emitter_geometry[component_id]
+        geometry = self._measure_emitter(component_id)
+        self._emitter_geometry[component_id] = geometry
+        return geometry
+
+    def _measure_emitter(self, component_id: int) -> EmitterGeometry | None:
+        bbox = self.objects[component_id - 1]
+        if bbox is None:
+            return None
+        height, width = self.shape
+        background = self.background
+        # Work on the star's bounding box (plus margin for the 3×3 closing)
+        # instead of the whole frame.
+        y0 = max(bbox[0].start - 2, 0)
+        y1 = min(bbox[0].stop + 2, height)
+        x0 = max(bbox[1].start - 2, 0)
+        x1 = min(bbox[1].stop + 2, width)
+        local_rgb = self.rgb[y0:y1, x0:x1]
+        local_lum = luminance(local_rgb)
+        component = self.labels[y0:y1, x0:x1] == component_id
+        peak = float(local_lum[component].max())
+
+        # Boost contrast until the stellar core becomes a solid ball with a
+        # clear border. The spike origin is the geometric center of that ball,
+        # not the brightness-weighted center of its halo.
+        normalized = np.clip(
+            (local_lum - background) / max(peak - background, 1e-6),
+            0.0,
+            1.0,
+        )
+        core_ball = component & (normalized >= 0.65)
+        core_ball = ndi.binary_closing(
+            core_ball,
+            structure=np.ones((3, 3), dtype=bool),
+        )
+        core_ball = ndi.binary_fill_holes(core_ball) & component
+
+        # If noise created more than one island, keep only the largest compact
+        # region, which represents the actual stellar core.
+        ball_labels, ball_count = ndi.label(core_ball)
+        if ball_count > 1:
+            ball_areas = np.bincount(ball_labels.ravel())
+            ball_areas[0] = 0
+            core_ball = ball_labels == int(np.argmax(ball_areas))
+        if not np.any(core_ball):
+            core_ball = component
+
+        core_y, core_x = np.nonzero(core_ball)
+        if core_y.size == 0:
+            return None
+        cy = y0 + float(np.mean(core_y))
+        cx = x0 + float(np.mean(core_x))
+        peak_level = float(
+            np.clip((peak - background) / max(1.0 - background, 1e-6), 0.0, 1.0)
+        )
+        color_sample = (
+            component
+            & (local_lum >= background + 0.15 * (peak - background))
+            & (local_lum <= background + 0.85 * (peak - background))
+        )
+        if np.count_nonzero(color_sample) < 3:
+            color_sample = component
+        sample_weights = np.clip(
+            local_lum[color_sample] - background, 1e-6, None
+        )
+        sampled_color = np.average(
+            local_rgb[color_sample],
+            axis=0,
+            weights=sample_weights,
+        ).astype(np.float32)
+        color_peak = max(float(np.max(sampled_color)), 1e-6)
+        return cy, cx, peak_level, sampled_color / color_peak
+
+
+def detect_star_emitters(
+    catalog: StarCatalog,
+    shape: tuple[int, int],
+    min_diameter: float,
+    feather: float,
+) -> tuple[
+    list[tuple[float, float, float, np.ndarray, float, float]],
+    np.ndarray,
+]:
+    """
+    Return one point emitter per selected star at the working resolution,
+    plus the per-pixel selection weight.
+
+    Crucially, the emitter is independent of the star-core diameter. A large
+    star therefore produces a brighter line, never a thicker line.
+    """
+    weights = catalog.selection_weights(min_diameter, feather)
+    return (
+        catalog.emitters(weights, shape),
+        catalog.pixel_selection(weights, shape),
+    )
+
+
+# Samples per arm length in the falloff lookup table.
+SPIKE_FALLOFF_STEPS = 4096
+
+
+def spike_falloff_table() -> np.ndarray:
+    """
+    Brightness falloff along a spike arm at fractional distances
+    0, 1/SPIKE_FALLOFF_STEPS, …, 1 from the star center to the arm tip,
+    followed by one zero entry for everything beyond the tip.
+    """
+    fraction = np.linspace(0.0, 1.0, SPIKE_FALLOFF_STEPS + 1)
+    falloff = np.exp(-fraction / 0.48) * np.power(1.0 - fraction, 0.35)
+    return np.append(falloff, 0.0).astype(np.float32)
+
+
+def arm_pixels(
+    cy: float, cx: float, theta: float, distances: np.ndarray
+) -> tuple[np.ndarray, np.ndarray]:
+    """Nearest pixel (row, column) for each sample along one spike arm."""
+    xs = cx + np.cos(theta) * distances
+    # Rows run top-down, so subtracting makes angles counter-clockwise on
+    # screen.
+    ys = cy - np.sin(theta) * distances
+    return np.rint(ys).astype(int), np.rint(xs).astype(int)
+
+
+def spike_width_gain(width: float) -> float:
+    """
+    Brightness scale for spike lines widened by ``width`` full-resolution
+    pixels.
+
+    Widening a line spreads its light sideways and lowers its peak. The scale
+    is chosen so that an axis-aligned four-spike cross, drawn as one-pixel
+    lines and blurred by ``width``, peaks at full brightness at its center.
+    It depends only on the width, so spike brightness is independent of the
+    image content, the spike count, the angle and the preview resolution.
+    """
+    width = float(width)
+    if width <= 0.05:
+        return 1.0
+    # gaussian_filter's kernel radius, plus a margin so every arm reaches
+    # beyond the kernel's reach from the center.
+    radius = int(4.0 * width + 0.5) + 2
+    size = 2 * radius + 1
+    reference = np.zeros((size, size), dtype=np.float32)
+    distances = np.arange(0.0, radius + 1.0, 0.75, dtype=np.float32)
+    for arm in range(4):
+        yy, xx = arm_pixels(radius, radius, arm * (np.pi / 2.0), distances)
+        valid = (xx >= 0) & (xx < size) & (yy >= 0) & (yy < size)
+        reference[yy[valid], xx[valid]] = 1.0
+    widened = ndi.gaussian_filter(reference, sigma=width, mode="constant")
+    return 1.0 / max(float(widened.max()), 1e-6)
+
+
+def spike_cross_profile(
+    line_width: float, sigma: float
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Brightness across a spike line by distance from its center line, in
+    working pixels.
+
+    The line is ``line_width`` pixels wide, widened by a Gaussian of
+    ``sigma`` pixels and averaged over each pixel's area, so thin and
+    sub-pixel lines stay smooth at every angle. The profile integrates to
+    ``line_width``: a line carries the same light however wide it is drawn.
+    """
+    sigma = max(float(sigma), 1e-3)
+    half_line = 0.5 * float(line_width)
+    half_pixel = 0.5
+    extent = half_line + half_pixel + 3.0 * sigma
+    offsets = np.linspace(0.0, extent, max(int(extent / 0.02), 2) + 1)
+
+    def cdf_integral(t: np.ndarray) -> np.ndarray:
+        # Antiderivative of the Gaussian's cumulative distribution.
+        z = t / sigma
+        return t * ndtr(z) + sigma * np.exp(-0.5 * z * z) / np.sqrt(2.0 * np.pi)
+
+    values = (
+        cdf_integral(offsets + half_line + half_pixel)
+        - cdf_integral(offsets + half_line - half_pixel)
+        - cdf_integral(offsets - half_line + half_pixel)
+        + cdf_integral(offsets - half_line - half_pixel)
+    )
+    # Lower the profile so it reaches zero at its edge without a visible
+    # step, then restore its total light.
+    values = np.clip(values - values[-1], 0.0, None)
+    spacing = offsets[1] - offsets[0]
+    total = spacing * (2.0 * values.sum() - values[0])
+    if total > 0.0:
+        values *= float(line_width) / total
+    return offsets, values
+
+
+def strip_pixels(
+    cy: np.ndarray,
+    cx: np.ndarray,
+    along_x: np.ndarray,
+    along_y: np.ndarray,
+    along_start: float,
+    along_end: np.ndarray,
+    half_width: float,
+    shape: tuple[int, int],
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Pixel centers inside a batch of rotated rectangles, one per spike arm.
+
+    Arm ``i`` starts at (cy[i], cx[i]) and runs along the unit direction
+    (along_x[i], along_y[i]), given as (column, row) components, from
+    ``along_start`` to ``along_end[i]``, extending ``half_width`` to either
+    side. Returns, for every covered pixel, the arm index, the flat pixel
+    index (row * width + column), the distance along the arm and the
+    absolute distance across it. Each pixel appears once per arm.
+    """
+    height, width = shape
+    across_x, across_y = -along_y, along_x
+
+    # Rows each rectangle spans, expanded to one entry per (arm, row).
+    row_low = (
+        cy
+        + np.minimum(along_y * along_start, along_y * along_end)
+        - np.abs(across_y) * half_width
+    )
+    row_high = (
+        cy
+        + np.maximum(along_y * along_start, along_y * along_end)
+        + np.abs(across_y) * half_width
+    )
+    first_row = np.maximum(np.ceil(row_low), 0.0)
+    last_row = np.minimum(np.floor(row_high), height - 1.0)
+    row_counts = np.clip(last_row - first_row + 1.0, 0.0, None).astype(np.intp)
+    arm_of_row = np.repeat(np.arange(cy.size), row_counts)
+    row_starts = np.cumsum(row_counts) - row_counts
+    rows = np.repeat(first_row.astype(np.intp), row_counts) + (
+        np.arange(arm_of_row.size) - np.repeat(row_starts, row_counts)
+    )
+    row_offsets = rows - cy[arm_of_row]
+    row_along_x = along_x[arm_of_row]
+    row_along_y = along_y[arm_of_row]
+    row_across_x = across_x[arm_of_row]
+    row_across_y = across_y[arm_of_row]
+
+    # Intersect each row with both pairs of rectangle edges. Each constraint
+    # has the form low <= coefficient * dx + offset <= high.
+    dx_low = np.full(rows.shape, -np.inf)
+    dx_high = np.full(rows.shape, np.inf)
+    for coefficient, offset, low, high in (
+        (row_along_x, row_along_y * row_offsets, along_start, along_end[arm_of_row]),
+        (row_across_x, row_across_y * row_offsets, -half_width, half_width),
+    ):
+        sloped = np.abs(coefficient) > 1e-9
+        divisor = np.where(sloped, coefficient, 1.0)
+        bound_a = (low - offset) / divisor
+        bound_b = (high - offset) / divisor
+        # A constraint with no x term either holds for the whole row or
+        # for none of it.
+        inside = (offset >= low) & (offset <= high)
+        dx_low = np.maximum(
+            dx_low,
+            np.where(
+                sloped,
+                np.minimum(bound_a, bound_b),
+                np.where(inside, -np.inf, np.inf),
+            ),
+        )
+        dx_high = np.minimum(
+            dx_high,
+            np.where(
+                sloped,
+                np.maximum(bound_a, bound_b),
+                np.where(inside, np.inf, -np.inf),
+            ),
+        )
+    row_cx = cx[arm_of_row]
+    first_col = np.maximum(np.ceil(row_cx + dx_low), 0.0)
+    last_col = np.minimum(np.floor(row_cx + dx_high), width - 1.0)
+    # Rows the rectangle misses have infinite bounds; they get no pixels.
+    first_col = np.where(np.isfinite(first_col), first_col, 0.0)
+    last_col = np.where(np.isfinite(last_col), last_col, -1.0)
+    col_counts = np.clip(last_col - first_col + 1.0, 0.0, None).astype(np.intp)
+
+    # Position of each row's first pixel relative to its arm. Along a row,
+    # each step right adds the arm direction's column component.
+    first_col_offsets = first_col - row_cx
+    row_first_along = first_col_offsets * row_along_x + row_offsets * row_along_y
+    row_first_across = (
+        first_col_offsets * row_across_x + row_offsets * row_across_y
+    )
+
+    arm_index = np.repeat(arm_of_row, col_counts)
+    run_starts = np.cumsum(col_counts) - col_counts
+    step = (np.arange(arm_index.size) - np.repeat(run_starts, col_counts)).astype(
+        np.float32
+    )
+    pixel_index = (
+        np.repeat(rows * width + first_col.astype(np.intp), col_counts)
+        + step.astype(np.intp)
+    )
+    along = np.repeat(row_first_along.astype(np.float32), col_counts)
+    along += step * np.repeat(row_along_x.astype(np.float32), col_counts)
+    across = np.repeat(row_first_across.astype(np.float32), col_counts)
+    across += step * np.repeat(row_across_x.astype(np.float32), col_counts)
+    np.abs(across, out=across)
+    return arm_index, pixel_index, along, across
+
+
+# Upper bound on pixels rasterized per batch, which caps temporary memory.
+SPIKE_BATCH_PIXELS = 4_000_000
+
+
+def draw_point_emitter_spikes(
+    shape: tuple[int, int, int],
+    emitters: list[
+        tuple[float, float, float, np.ndarray, float, float]
+    ],
+    length: float,
+    width: float,
+    angle_degrees: float,
+    spike_count: int = 4,
+    alternate_length_ratio: float = 1.0,
+    render_scale: float = 1.0,
+) -> np.ndarray:
+    """
+    Draw ``spike_count`` lines from each point emitter, evenly spaced around
+    the star, starting at ``angle_degrees``. Every second arm (arm indices
+    1, 3, 5, …) is drawn at ``alternate_length_ratio`` times the length of
+    the primary arms.
+
+    Each arm is drawn directly at its final width, and overlapping arms
+    combine by taking the brighter value. Where the arms meet at the star
+    they therefore stay as bright as a single arm instead of adding up into
+    a bright blob over the star.
+
+    ``length`` and ``width`` are in full-resolution pixels. ``render_scale``
+    is the number of working-resolution pixels per full-resolution pixel.
+    Below full resolution each line carries the light that the
+    full-resolution line contributes to the same area, so a reduced preview
+    matches the full-resolution result averaged down to the preview size.
+    """
+    height, image_width, channels = shape
+    canvas = np.zeros(shape, dtype=np.float32)
+    if not emitters:
+        return canvas
+    render_scale = max(float(render_scale), 1e-6)
+    length = max(float(length), 2.0)
+    width = max(float(width), 0.0)
+    arm_count = max(1, int(spike_count))
+    alternate_length_ratio = max(float(alternate_length_ratio), 0.0)
+    base_angle = np.deg2rad(float(angle_degrees))
+
+    # Per-star arm length scale and color.
+    center_y = np.array([emitter[0] for emitter in emitters], dtype=np.float64)
+    center_x = np.array([emitter[1] for emitter in emitters], dtype=np.float64)
+    diameters = np.array([emitter[4] for emitter in emitters], dtype=np.float64)
+    selection = np.clip(
+        np.array([emitter[5] for emitter in emitters], dtype=np.float64),
+        0.0,
+        1.0,
+    )
+    diameter_ratio = np.clip(diameters / max(float(diameters.max()), 1e-6), 0.0, 1.0)
+    size_factor = 0.30 + 0.70 * np.power(diameter_ratio, 0.70)
+    emitter_scale = size_factor * np.power(selection, 0.35)
+    if channels == 1:
+        colors = np.array([[emitter[2]] for emitter in emitters], dtype=np.float32)
+    else:
+        colors = np.array(
+            [np.asarray(emitter[3][:channels]) for emitter in emitters],
+            dtype=np.float32,
+        )
+    colors *= spike_width_gain(width)
+
+    # One entry per arm. Lengths are clamped in full-resolution pixels, then
+    # converted to the working resolution; odd-numbered arms use the
+    # alternate length.
+    arm_angles = base_angle + np.arange(arm_count) * (2.0 * np.pi / arm_count)
+    arm_ratios = np.where(np.arange(arm_count) % 2 == 1, alternate_length_ratio, 1.0)
+    arm_star = np.repeat(np.arange(len(emitters)), arm_count)
+    arm_theta = np.tile(arm_angles, len(emitters))
+    arm_length = (
+        np.maximum(2.0, length * np.tile(arm_ratios, len(emitters)) * emitter_scale[arm_star])
+        * render_scale
+    )
+    arm_y = center_y[arm_star]
+    arm_x = center_x[arm_star]
+    along_x = np.cos(arm_theta)
+    along_y = -np.sin(arm_theta)  # rows run top-down: angles turn counter-clockwise
+
+    # A full-resolution line is one full-resolution pixel wide; its width
+    # setting is a fixed optical blur, entirely independent of star size.
+    cross_offsets, cross_values = spike_cross_profile(
+        render_scale, width * render_scale
+    )
+    half_width = float(cross_offsets[-1])
+    # Lookup tables indexed by rounding; the trailing zero entry covers
+    # everything past the end of the profile or the arm tip.
+    cross_table = np.append(cross_values, 0.0).astype(np.float32)
+    cross_steps_per_pixel = np.float32(
+        (cross_offsets.size - 1) / max(half_width, 1e-6)
+    )
+    falloff_table = spike_falloff_table()
+    falloff_last = falloff_table.size - 1
+    # Each arm begins with a rounded cap behind the center, shaped like its
+    # cross-section, so the arms join in a round junction the width of a
+    # single line.
+    along_start = -half_width
+
+    # Rasterize in batches of whole arms with bounded pixel counts.
+    arm_area = (arm_length - along_start + 2.0) * (2.0 * half_width + 2.0)
+    batch_of_arm = (np.cumsum(arm_area) // SPIKE_BATCH_PIXELS).astype(np.intp)
+    batch_bounds = np.flatnonzero(np.diff(batch_of_arm)) + 1
+    canvas_values = canvas.reshape(-1)
+    for batch in np.split(np.arange(arm_star.size), batch_bounds):
+        arm, pixel_index, along, across = strip_pixels(
+            arm_y[batch],
+            arm_x[batch],
+            along_x[batch],
+            along_y[batch],
+            along_start,
+            arm_length[batch],
+            half_width,
+            (height, image_width),
+        )
+        if arm.size == 0:
+            continue
+        across *= cross_steps_per_pixel
+        across += 0.5
+        cross_index = np.minimum(across, cross_table.size - 1).astype(np.intp)
+        level = cross_table[cross_index]
+        # Rounded cap: behind the center, light falls off with distance the
+        # same way it does across the line.
+        behind = np.flatnonzero(along < 0.0)
+        cap_index = np.minimum(
+            -along[behind] * cross_steps_per_pixel + 0.5, cross_table.size - 1
+        ).astype(np.intp)
+        level[behind] *= cross_table[cap_index] / max(float(cross_table[0]), 1e-12)
+        # Fraction of the arm length, in falloff table steps; the cap uses
+        # the center value.
+        falloff_steps = (SPIKE_FALLOFF_STEPS / arm_length[batch]).astype(np.float32)
+        along *= falloff_steps[arm]
+        np.maximum(along, 0.0, out=along)
+        along += 0.5
+        falloff_index = np.minimum(along, falloff_last).astype(np.intp)
+        level *= falloff_table[falloff_index]
+        pixel_index *= channels
+        star_color = colors[arm_star[batch][arm]]
+        for channel in range(channels):
+            np.maximum.at(
+                canvas_values,
+                pixel_index + channel,
+                level * star_color[:, channel],
+            )
+
+    return np.clip(canvas, 0.0, 1.0)
+
+
+def render_spikes(
+    base_rgb: np.ndarray,
+    catalog: StarCatalog,
+    min_diameter: float,
+    feather: float,
+    strength: float,
+    length: float,
+    width: float,
+    angle: float,
+    spike_count: int = 4,
+    alternate_length_ratio: float = 1.0,
+    render_scale: float = 1.0,
+    blocked_mask: np.ndarray | None = None,
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    Screen-blend star spikes onto ``base_rgb``. Returns the result and the
+    per-pixel star selection weight, which the preview uses to highlight
+    selected stars.
+
+    ``length`` and ``width`` are in full-resolution pixels; ``render_scale``
+    is the number of working-resolution pixels per full-resolution pixel.
+    Where ``blocked_mask`` is 1.0 the image is returned unchanged, and stars
+    whose center is blocked get no spikes.
+    """
+    emitters, selection_weight = detect_star_emitters(
+        catalog, base_rgb.shape[:2], min_diameter, feather
+    )
+    if blocked_mask is not None:
+        allowed = 1.0 - np.clip(blocked_mask, 0.0, 1.0)
+        selection_weight *= allowed
+        emitters = [
+            emitter
+            for emitter in emitters
+            if allowed[
+                int(np.clip(round(emitter[0]), 0, allowed.shape[0] - 1)),
+                int(np.clip(round(emitter[1]), 0, allowed.shape[1] - 1)),
+            ]
+            > 0.5
+        ]
+    if not emitters:
+        return base_rgb.copy(), selection_weight
+    spike_rgb = draw_point_emitter_spikes(
+        base_rgb.shape,
+        emitters,
+        length,
+        width,
+        angle,
+        spike_count=spike_count,
+        alternate_length_ratio=alternate_length_ratio,
+        render_scale=render_scale,
+    )
+    spike_rgb = np.clip(spike_rgb * strength, 0.0, 1.0)
+
+    # Screen blend: 1 - (1 - base) * (1 - spikes)
+    result = 1.0 - (1.0 - base_rgb) * (1.0 - spike_rgb)
+    # Protect only the exact center pixel. The spike lines still run underneath
+    # and visibly meet the stellar core without creating a large artificial gap.
+    for cy, cx, *_rest in emitters:
+        iy = int(np.clip(round(cy), 0, result.shape[0] - 1))
+        ix = int(np.clip(round(cx), 0, result.shape[1] - 1))
+        result[iy, ix] = base_rgb[iy, ix]
+    if blocked_mask is not None:
+        blocked = np.clip(blocked_mask, 0.0, 1.0)[..., None]
+        result = result * (1.0 - blocked) + base_rgb * blocked
+    return np.clip(result, 0.0, 1.0), selection_weight
+
+
+@dataclass(frozen=True)
+class MaskStroke:
+    """One mask edit, stored in full-resolution pixel coordinates."""
+
+    kind: str  # "lasso" (filled polygon) or "brush" (round-capped polyline)
+    points: tuple[tuple[float, float], ...]
+    erase: bool = False
+    diameter: float = 0.0  # brush diameter in full-resolution pixels
+
+
+def rasterize_mask(
+    strokes: tuple[MaskStroke, ...],
+    shape: tuple[int, int],
+    scale: float,
+) -> np.ndarray | None:
+    """
+    Replay mask strokes in order at the requested resolution and return the
+    painted area (1.0 = painted), or None when there are no strokes.
+
+    Strokes are stored in full-resolution coordinates and re-rendered on
+    demand, which avoids the drift of resampling a bitmap mask and gives an
+    exact mask for the full-resolution push.
+    """
+    if not strokes:
+        return None
+    height, width = shape
+    image = QImage(width, height, QImage.Format.Format_Grayscale8)
+    image.fill(0)
+    painter = QPainter(image)
+    for stroke in strokes:
+        value = QColor(0, 0, 0) if stroke.erase else QColor(255, 255, 255)
+        points = [QPointF(x * scale, y * scale) for x, y in stroke.points]
+        if not points:
+            continue
+        if stroke.kind == "lasso":
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(value)
+            painter.drawPolygon(QPolygonF(points))
+            continue
+        brush_width = max(stroke.diameter * scale, 1.0)
+        if len(points) == 1:
+            painter.setPen(Qt.PenStyle.NoPen)
+            painter.setBrush(value)
+            painter.drawEllipse(points[0], brush_width / 2.0, brush_width / 2.0)
+        else:
+            painter.setPen(
+                QPen(
+                    value,
+                    brush_width,
+                    Qt.PenStyle.SolidLine,
+                    Qt.PenCapStyle.RoundCap,
+                    Qt.PenJoinStyle.RoundJoin,
+                )
+            )
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.drawPolyline(QPolygonF(points))
+    painter.end()
+
+    ptr = image.bits()
+    ptr.setsize(image.sizeInBytes())
+    raster = np.frombuffer(ptr, dtype=np.uint8).reshape(
+        height, image.bytesPerLine()
+    )[:, :width].copy()
+    return (raster > 127).astype(np.float32)
+
+
+def resize_preview(rgb: np.ndarray, max_side: int = PREVIEW_MAX) -> np.ndarray:
+    h, w = rgb.shape[:2]
+    scale = min(1.0, max_side / max(h, w))
+    if scale >= 1.0:
+        return rgb.copy()
+    return ndi.zoom(rgb, (scale, scale, 1), order=1, prefilter=False)
+
+
+# Blue tint marking areas where spikes are blocked by the mask.
+MASK_OVERLAY_RGB = (45, 135, 255)
+MASK_OVERLAY_ALPHA = 105
+
+
+def to_qimage(rgb: np.ndarray) -> QImage:
+    """
+    Convert a 0..1 float image to a 32-bit RGB QImage, the format Qt draws
+    fastest with scaling transforms.
+    """
+    rgb8 = np.clip(rgb * 255.0, 0, 255).astype(np.uint8)
+    if rgb8.shape[2] == 1:
+        red = green = blue = rgb8[..., 0].astype(np.uint32)
+    else:
+        red, green, blue = (rgb8[..., c].astype(np.uint32) for c in range(3))
+    packed = np.ascontiguousarray(
+        np.uint32(0xFF000000) | (red << 16) | (green << 8) | blue
+    )
+    height, width = packed.shape
+    return QImage(
+        packed.data, width, height, 4 * width, QImage.Format.Format_RGB32
+    ).copy()
+
+
+def mask_overlay_image(mask: np.ndarray) -> QImage:
+    """Premultiplied ARGB overlay tinting blocked areas (mask 1.0) blue."""
+    alpha = np.rint(np.clip(mask, 0.0, 1.0) * MASK_OVERLAY_ALPHA).astype(np.uint8)
+    levels = np.arange(256, dtype=np.uint32)
+    red, green, blue = (np.uint32(c) for c in MASK_OVERLAY_RGB)
+    # Premultiplied format: color channels are scaled by alpha.
+    lookup = (
+        (levels << 24)
+        | (((red * levels + 127) // 255) << 16)
+        | (((green * levels + 127) // 255) << 8)
+        | ((blue * levels + 127) // 255)
+    )
+    packed = np.ascontiguousarray(lookup[alpha])
+    height, width = packed.shape
+    return QImage(
+        packed.data,
+        width,
+        height,
+        4 * width,
+        QImage.Format.Format_ARGB32_Premultiplied,
+    ).copy()
+
+
+class SpikeWorker(QThread):
+    """
+    Runs render_spikes off the GUI thread.
+
+    Preview requests coalesce: only the most recently submitted preview is
+    computed, so dragging a slider never queues up a backlog. A pending push
+    always takes priority over a pending preview.
+
+    The full-resolution star catalog is built on this thread the first time
+    it is needed and reused for every later job.
+    """
+
+    preview_done = pyqtSignal(int, object, object)
+    preview_failed = pyqtSignal(int, str)
+    push_done = pyqtSignal(object)
+    push_failed = pyqtSignal(str)
+    status_changed = pyqtSignal(str)
+
+    def __init__(self, full_rgb: np.ndarray, parent=None):
+        super().__init__(parent)
+        self._full_rgb = full_rgb
+        self._catalog: StarCatalog | None = None
+        self._condition = threading.Condition()
+        self._preview_job: tuple[int, dict] | None = None
+        self._push_job: dict | None = None
+        self._stopping = False
+
+    def _star_catalog(self) -> StarCatalog:
+        if self._catalog is None:
+            self.status_changed.emit(
+                "Detecting stars on the full-resolution image…"
+            )
+            try:
+                self._catalog = StarCatalog(self._full_rgb)
+            finally:
+                self.status_changed.emit("")
+        return self._catalog
+
+    def _render(self, kwargs: dict) -> tuple[np.ndarray, np.ndarray]:
+        return render_spikes(catalog=self._star_catalog(), **kwargs)
+
+    def submit_preview(self, job_id: int, kwargs: dict) -> None:
+        with self._condition:
+            self._preview_job = (job_id, kwargs)
+            self._condition.notify_all()
+
+    def submit_push(self, kwargs: dict) -> None:
+        with self._condition:
+            self._push_job = kwargs
+            self._condition.notify_all()
+
+    def stop(self) -> None:
+        with self._condition:
+            self._stopping = True
+            self._condition.notify_all()
+        self.wait()
+
+    def run(self) -> None:
+        while True:
+            with self._condition:
+                while not (
+                    self._preview_job or self._push_job or self._stopping
+                ):
+                    self._condition.wait()
+                if self._stopping:
+                    return
+                push_job = self._push_job
+                self._push_job = None
+                preview_job = None
+                if push_job is None:
+                    preview_job = self._preview_job
+                    self._preview_job = None
+
+            if push_job is not None:
+                try:
+                    result, _selection = self._render(push_job)
+                except Exception as exc:
+                    self.push_failed.emit(str(exc))
+                else:
+                    self.push_done.emit(result)
+            else:
+                job_id, kwargs = preview_job
+                try:
+                    result, selection = self._render(kwargs)
+                except Exception as exc:
+                    self.preview_failed.emit(job_id, str(exc))
+                else:
+                    self.preview_done.emit(job_id, result, selection)
+
+
+class NumericControl(QWidget):
+    """Slider plus an editable value box with native up/down step buttons."""
+
+    valueChanged = pyqtSignal(float)
+
+    def __init__(
+        self,
+        minimum: float,
+        maximum: float,
+        step: float,
+        value: float,
+        decimals: int = 2,
+        suffix: str = "",
+    ):
+        super().__init__()
+        self.scale = 10 ** int(decimals)
+        self.default_value = float(value)
+        self.slider = QSlider(Qt.Orientation.Horizontal)
+        self.slider.setToolTip("Double-click resets to the default value.")
+        self.slider.installEventFilter(self)
+        self.spin = QDoubleSpinBox()
+        self.spin.setDecimals(decimals)
+        self.spin.setKeyboardTracking(False)
+        self.spin.setMinimumWidth(94)
+        self.setRange(minimum, maximum)
+        self.setSingleStep(step)
+        self.setSuffix(suffix)
+
+        layout = QHBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(6)
+        layout.addWidget(self.slider, 1)
+        layout.addWidget(self.spin)
+
+        self.slider.valueChanged.connect(self._from_slider)
+        self.spin.valueChanged.connect(self._from_spin)
+        self.setValue(value)
+
+    def setRange(self, minimum: float, maximum: float) -> None:
+        self.spin.setRange(minimum, maximum)
+        self.slider.setRange(
+            int(round(minimum * self.scale)),
+            int(round(maximum * self.scale)),
+        )
+
+    def setSingleStep(self, step: float) -> None:
+        self.spin.setSingleStep(step)
+        self.slider.setSingleStep(max(1, int(round(step * self.scale))))
+        self.slider.setPageStep(max(1, int(round(step * self.scale * 5))))
+
+    def setSuffix(self, suffix: str) -> None:
+        self.spin.setSuffix(suffix)
+
+    def setToolTip(self, text: str) -> None:
+        """
+        Show ``text`` on the slider and the value box. The slider's tooltip
+        also explains how to reset it.
+        """
+        super().setToolTip(text)
+        self.spin.setToolTip(text)
+        default_text = self.spin.textFromValue(self.default_value) + self.spin.suffix()
+        self.slider.setToolTip(
+            f"{text}\n\nDouble-click the slider to reset it to {default_text}."
+        )
+
+    def setValue(self, value: float) -> None:
+        self.spin.setValue(value)
+        self.slider.setValue(int(round(value * self.scale)))
+
+    def value(self) -> float:
+        return float(self.spin.value())
+
+    def eventFilter(self, watched, event) -> bool:
+        if (
+            watched is self.slider
+            and event.type() == QEvent.Type.MouseButtonDblClick
+        ):
+            self.setValue(self.default_value)
+            return True
+        return super().eventFilter(watched, event)
+
+    def _from_slider(self, value: int) -> None:
+        numeric = value / self.scale
+        self.spin.blockSignals(True)
+        self.spin.setValue(numeric)
+        self.spin.blockSignals(False)
+        self.valueChanged.emit(float(numeric))
+
+    def _from_spin(self, value: float) -> None:
+        self.slider.blockSignals(True)
+        self.slider.setValue(int(round(value * self.scale)))
+        self.slider.blockSignals(False)
+        self.valueChanged.emit(float(value))
+
+
+class CollapsibleSection(QWidget):
+    """
+    Titled control group whose contents can be hidden by clicking its title.
+    The header can also hold extra widgets, such as an enable checkbox, that
+    stay visible while the section is collapsed.
+    """
+
+    def __init__(self, title: str, tooltip: str, expanded: bool = True):
+        super().__init__()
+        self.toggle_button = QToolButton()
+        self.toggle_button.setText(title)
+        self.toggle_button.setToolTip(tooltip)
+        self.toggle_button.setCheckable(True)
+        self.toggle_button.setToolButtonStyle(
+            Qt.ToolButtonStyle.ToolButtonTextBesideIcon
+        )
+        self.toggle_button.setStyleSheet(
+            "QToolButton { border: none; font-weight: bold; padding: 2px; }"
+        )
+
+        self.header_layout = QHBoxLayout()
+        self.header_layout.setContentsMargins(0, 0, 0, 0)
+        self.header_layout.addWidget(self.toggle_button)
+        self.header_layout.addStretch(1)
+
+        self.content = QFrame()
+        self.content.setObjectName("sectionContent")
+        self.content.setStyleSheet(
+            "QFrame#sectionContent { border: 1px solid palette(mid); "
+            "border-radius: 6px; }"
+        )
+
+        layout = QVBoxLayout(self)
+        layout.setContentsMargins(0, 0, 0, 0)
+        layout.setSpacing(4)
+        layout.addLayout(self.header_layout)
+        layout.addWidget(self.content)
+
+        self.toggle_button.toggled.connect(self._show_expanded)
+        self.toggle_button.setChecked(expanded)
+        self._show_expanded(expanded)
+
+    def set_content_layout(self, layout) -> None:
+        self.content.setLayout(layout)
+
+    def add_header_widget(self, widget: QWidget) -> None:
+        self.header_layout.addWidget(widget)
+
+    def set_expanded(self, expanded: bool) -> None:
+        self.toggle_button.setChecked(expanded)
+
+    def is_expanded(self) -> bool:
+        return self.toggle_button.isChecked()
+
+    def _show_expanded(self, expanded: bool) -> None:
+        self.toggle_button.setArrowType(
+            Qt.ArrowType.DownArrow if expanded else Qt.ArrowType.RightArrow
+        )
+        self.content.setVisible(expanded)
+        # Layouts cache each widget's size; refresh them so the new size
+        # takes effect even before the window is first shown.
+        self.content.updateGeometry()
+        self.updateGeometry()
+
+
+class PreviewCanvas(QWidget):
+    """
+    Widget sized to the zoomed image. Each paint event draws only the exposed
+    area, so zooming and scrolling cost the same at any zoom level.
+    """
+
+    def __init__(self, viewer: ZoomPreview):
+        super().__init__()
+        self._viewer = viewer
+        # Every exposed pixel is painted, so Qt can skip erasing first.
+        self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
+        # All mouse input is handled by the viewport's event filter.
+        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+
+    def paintEvent(self, event) -> None:
+        painter = QPainter(self)
+        try:
+            self._viewer.paint_canvas(painter, event.rect())
+        finally:
+            painter.end()
+
+
+class ZoomPreview(QScrollArea):
+    """
+    Scrollable viewer with wheel zoom, panning and mask editing tools.
+
+    Tools: "pan" (left-drag pans), "lasso" (drag a closed region) and
+    "brush" (paint with a round brush). Middle-drag pans with any tool, and
+    a left double-click fits the image to the viewer with any tool; a dot the
+    brush painted on the double-click's first click is withdrawn through
+    ``stroke_withdrawn_callback()``. Finished strokes are reported in preview-pixel coordinates through
+    ``stroke_committed_callback(kind, points, erase)``; the window owns the
+    mask and hands back the blocked-spikes mask for display.
+
+    Rendering never builds an enlarged copy of the image. At zoom >= 1 the
+    visible area is drawn straight from the preview image. Below zoom 1 the
+    image is area-averaged down to the zoomed size, so faint stars and thin
+    spikes keep their brightness, and cached until the zoom changes. The mask
+    overlay is a separate layer rebuilt only when the mask changes.
+    In-progress strokes and the brush cursor repaint only the area they
+    touch.
+    """
+
+    LASSO_COLOR = QColor(70, 170, 255)
+    ERASE_COLOR = QColor(255, 150, 60)
+
+    def __init__(self):
+        super().__init__()
+        # Canvas coordinates are preview-pixel coordinates times the zoom.
+        self.canvas = PreviewCanvas(self)
+        self.setWidget(self.canvas)
+        self.setWidgetResizable(False)
+        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self.setMinimumSize(600, 500)
+        self.setStyleSheet("background: #111; border: none;")
+        self.viewport().installEventFilter(self)
+        self.viewport().setMouseTracking(True)
+        self.source_image = QImage()
+        # Area-averaged source at the current zoom, for zoom < 1, keyed by
+        # canvas size.
+        self._zoomed_out: tuple[tuple[int, int], QImage] | None = None
+        # Mask overlay layer at the preview resolution.
+        self._overlay: QImage | None = None
+        self.zoom = 1.0
+        self.fit_mode = True
+        self.dragging = False
+        self.drag_start = QPoint()
+        self.h_start = 0
+        self.v_start = 0
+        self.tool = "pan"
+        self.erase_mode = False
+        # In include mode painted areas allow spikes; this only changes how
+        # in-progress brush strokes are drawn.
+        self.include_mode = False
+        self.brush_diameter = 20.0  # preview pixels
+        # Display-only blocked-spikes mask at the preview resolution.
+        self.blocked_mask: np.ndarray | None = None
+        self.mask_visible = False
+        self.stroke_committed_callback = None
+        # Called to withdraw the brush dot committed by the first click of a
+        # double-click, which fits the image instead of painting.
+        self.stroke_withdrawn_callback = None
+        self._click_dot_committed = False
+        self._stroke_active = False
+        self._stroke_erase = False
+        self._stroke_points: list[QPointF] = []  # preview pixel coordinates
+        self._stroke_outline: QPainterPath | None = None  # canvas coordinates
+        self._hover: QPointF | None = None  # brush cursor, canvas coordinates
+        self._hover_erase = False
+        self._apply_tool_cursor()
+
+    # ----- state setters -------------------------------------------------
+
+    def set_source_image(self, image: QImage) -> None:
+        self.source_image = image
+        self._zoomed_out = None
+        # A mask computed for a new preview resolution waits for the matching
+        # source image before it can be shown.
+        if self._overlay is None or self._overlay.size() != image.size():
+            self._rebuild_overlay()
+        self._layout_canvas()
+        self.canvas.update()
+
+    def set_tool(self, tool: str) -> None:
+        self._cancel_stroke()
+        self._click_dot_committed = False
+        self.tool = tool
+        if tool != "brush":
+            self._set_hover(None)
+        self._apply_tool_cursor()
+
+    def set_erase_mode(self, erase: bool) -> None:
+        self.erase_mode = bool(erase)
+        self._hover_erase = self.erase_mode
+        self._set_hover(self._hover)
+
+    def set_include_mode(self, include: bool) -> None:
+        self.include_mode = bool(include)
+
+    def set_brush_diameter(self, diameter: float) -> None:
+        """Brush diameter in preview pixels."""
+        hover = self._hover
+        self._set_hover(None)
+        self.brush_diameter = max(float(diameter), 0.5)
+        self._set_hover(hover)
+
+    def set_blocked_mask(self, mask: np.ndarray | None) -> None:
+        self.blocked_mask = mask
+        self._rebuild_overlay()
+        self.canvas.update()
+
+    def set_mask_visible(self, visible: bool) -> None:
+        self.mask_visible = bool(visible)
+        self._rebuild_overlay()
+        self.canvas.update()
+
+    def fit_to_viewer(self) -> None:
+        self.fit_mode = True
+        self._layout_canvas()
+        self.canvas.update()
+
+    def _rebuild_overlay(self) -> None:
+        mask = self.blocked_mask
+        if (
+            mask is None
+            or not self.mask_visible
+            or self.source_image.isNull()
+            or mask.shape != (self.source_image.height(), self.source_image.width())
+        ):
+            self._overlay = None
+        else:
+            self._overlay = mask_overlay_image(mask)
+
+    # ----- coordinates ---------------------------------------------------
+
+    def source_point(self, viewport_point: QPoint) -> QPointF:
+        """Map a viewport position to preview-pixel coordinates."""
+        canvas_point = self.canvas.mapFrom(self.viewport(), viewport_point)
+        zoom = max(self.zoom, 1e-6)
+        return QPointF(
+            float(np.clip(canvas_point.x() / zoom, 0.0, self.source_image.width())),
+            float(np.clip(canvas_point.y() / zoom, 0.0, self.source_image.height())),
+        )
+
+    def _to_canvas(self, point: QPointF) -> QPointF:
+        return QPointF(point.x() * self.zoom, point.y() * self.zoom)
+
+    # ----- mouse handling ------------------------------------------------
+
+    def eventFilter(self, watched, event) -> bool:
+        if watched is not self.viewport():
+            return super().eventFilter(watched, event)
+        etype = event.type()
+        if etype == QEvent.Type.Wheel and not self.source_image.isNull():
+            steps = event.angleDelta().y() / 120.0
+            if steps:
+                position = event.position()
+                # Canvas coordinates include the centring offset, so the
+                # zoom stays anchored even when the image is smaller than
+                # the viewport.
+                canvas_point = self.canvas.mapFrom(
+                    self.viewport(), position.toPoint()
+                )
+                old_zoom = self.zoom
+                self.fit_mode = False
+                self.zoom = float(np.clip(self.zoom * (1.2 ** steps), 0.1, 12.0))
+                ratio = self.zoom / max(old_zoom, 1e-6)
+                self._layout_canvas()
+                self.horizontalScrollBar().setValue(
+                    int(canvas_point.x() * ratio - position.x())
+                )
+                self.verticalScrollBar().setValue(
+                    int(canvas_point.y() * ratio - position.y())
+                )
+                return True
+        elif etype == QEvent.Type.MouseButtonPress:
+            button = event.button()
+            if button == Qt.MouseButton.MiddleButton or (
+                button == Qt.MouseButton.LeftButton and self.tool == "pan"
+            ):
+                self._begin_pan(event)
+                return True
+            if button == Qt.MouseButton.LeftButton and self.tool in (
+                "lasso",
+                "brush",
+            ):
+                self._begin_stroke(event)
+                return True
+        elif etype == QEvent.Type.MouseMove:
+            if self.dragging:
+                delta = event.position().toPoint() - self.drag_start
+                self.horizontalScrollBar().setValue(self.h_start - delta.x())
+                self.verticalScrollBar().setValue(self.v_start - delta.y())
+                return True
+            if self._stroke_active:
+                self._extend_stroke(event)
+                return True
+            if self.tool == "brush":
+                self._hover_erase = self.erase_mode != self._alt_held(event)
+                self._set_hover(
+                    QPointF(
+                        self.canvas.mapFrom(
+                            self.viewport(), event.position().toPoint()
+                        )
+                    )
+                )
+                return True
+        elif etype == QEvent.Type.MouseButtonRelease:
+            if self.dragging and event.button() in (
+                Qt.MouseButton.LeftButton,
+                Qt.MouseButton.MiddleButton,
+            ):
+                self.dragging = False
+                self._apply_tool_cursor()
+                return True
+            if self._stroke_active and event.button() == Qt.MouseButton.LeftButton:
+                self._finish_stroke()
+                return True
+        elif (
+            etype == QEvent.Type.MouseButtonDblClick
+            and event.button() == Qt.MouseButton.LeftButton
+            and not self.source_image.isNull()
+        ):
+            self._fit_on_double_click(event)
+            return True
+        elif etype == QEvent.Type.Leave:
+            self._set_hover(None)
+        return super().eventFilter(watched, event)
+
+    @staticmethod
+    def _alt_held(event) -> bool:
+        return bool(event.modifiers() & Qt.KeyboardModifier.AltModifier)
+
+    def _apply_tool_cursor(self) -> None:
+        self.viewport().setCursor(
+            Qt.CursorShape.OpenHandCursor
+            if self.tool == "pan"
+            else Qt.CursorShape.CrossCursor
+        )
+
+    def _begin_pan(self, event) -> None:
+        self.dragging = True
+        self.drag_start = event.position().toPoint()
+        self.h_start = self.horizontalScrollBar().value()
+        self.v_start = self.verticalScrollBar().value()
+        self.viewport().setCursor(Qt.CursorShape.ClosedHandCursor)
+
+    # ----- strokes -------------------------------------------------------
+
+    def _begin_stroke(self, event) -> None:
+        if self.source_image.isNull():
+            return
+        # Holding Option/Alt flips between adding and erasing for this stroke.
+        self._stroke_erase = self.erase_mode != self._alt_held(event)
+        point = self.source_point(event.position().toPoint())
+        self._stroke_points = [point]
+        self._stroke_active = True
+        if self.tool == "brush":
+            self._hover_erase = self._stroke_erase
+            self._rebuild_stroke_outline()
+            self._set_hover(self._to_canvas(point))
+        self._update_segment(point, point)
+
+    def _extend_stroke(self, event) -> None:
+        point = self.source_point(event.position().toPoint())
+        last = self._stroke_points[-1]
+        # Skip tiny moves to keep stroke paths compact: one screen pixel for
+        # the lasso, a tenth of the brush width for the brush.
+        min_step = 1.0
+        if self.tool == "brush":
+            min_step = max(1.0, 0.1 * self.brush_diameter * self.zoom)
+            self._set_hover(self._to_canvas(point))
+        moved = max(abs(point.x() - last.x()), abs(point.y() - last.y()))
+        if moved * self.zoom < min_step:
+            return
+        self._stroke_points.append(point)
+        if self.tool == "brush":
+            self._rebuild_stroke_outline()
+        self._update_segment(last, point)
+
+    def _finish_stroke(self) -> None:
+        kind = self.tool
+        points = [(point.x(), point.y()) for point in self._stroke_points]
+        erase = self._stroke_erase
+        # The callback re-renders the committed mask before the in-progress
+        # stroke is cleared, so the edit never flickers.
+        committed = (kind == "brush" or len(points) >= 3) and (
+            self.stroke_committed_callback is not None
+        )
+        if committed:
+            self.stroke_committed_callback(kind, points, erase)
+        # A brush click without movement leaves a single dot; remember it in
+        # case this click turns out to be the first half of a double-click.
+        # Every committed stroke overwrites this, so it always describes the
+        # most recent one.
+        self._click_dot_committed = committed and kind == "brush" and len(points) == 1
+        self._cancel_stroke()
+
+    def _fit_on_double_click(self, event) -> None:
+        """
+        Fit the image to the viewer. A double-click arrives after the press
+        and release of its first click, and on some platforms after a second
+        press too, so discard whatever those clicks painted.
+        """
+        self._cancel_stroke()
+        if self._click_dot_committed and self.stroke_withdrawn_callback is not None:
+            self.stroke_withdrawn_callback()
+        self._click_dot_committed = False
+        self.fit_to_viewer()
+        if self.tool == "brush":
+            # Keep the brush cursor under the mouse at the new zoom.
+            self._set_hover(
+                QPointF(
+                    self.canvas.mapFrom(self.viewport(), event.position().toPoint())
+                )
+            )
+
+    def _cancel_stroke(self) -> None:
+        was_active = self._stroke_active
+        self._stroke_active = False
+        self._stroke_points = []
+        self._stroke_outline = None
+        if was_active:
+            self.canvas.update()
+
+    def _stroke_blocks_spikes(self) -> bool:
+        # Painting blocks spikes in exclude mode; erasing blocks them in
+        # include mode.
+        return self._stroke_erase == self.include_mode
+
+    def _rebuild_stroke_outline(self) -> None:
+        width = max(self.brush_diameter * self.zoom, 1.0)
+        points = [self._to_canvas(point) for point in self._stroke_points]
+        if len(points) == 1:
+            outline = QPainterPath()
+            outline.addEllipse(points[0], width / 2.0, width / 2.0)
+        else:
+            path = QPainterPath(points[0])
+            for point in points[1:]:
+                path.lineTo(point)
+            stroker = QPainterPathStroker()
+            stroker.setWidth(width)
+            stroker.setCapStyle(Qt.PenCapStyle.RoundCap)
+            stroker.setJoinStyle(Qt.PenJoinStyle.RoundJoin)
+            outline = stroker.createStroke(path)
+        outline.setFillRule(Qt.FillRule.WindingFill)
+        self._stroke_outline = outline
+
+    # ----- repainting ----------------------------------------------------
+
+    def _update_segment(self, start: QPointF, end: QPointF) -> None:
+        pad = 4.0
+        if self.tool == "brush":
+            pad += self.brush_diameter * self.zoom / 2.0
+        a = self._to_canvas(start)
+        b = self._to_canvas(end)
+        self.canvas.update(
+            QRectF(
+                min(a.x(), b.x()) - pad,
+                min(a.y(), b.y()) - pad,
+                abs(a.x() - b.x()) + 2.0 * pad,
+                abs(a.y() - b.y()) + 2.0 * pad,
+            ).toAlignedRect()
+        )
+
+    def _hover_rect(self, center: QPointF) -> QRect:
+        radius = self.brush_diameter * self.zoom / 2.0 + 4.0
+        return QRectF(
+            center.x() - radius, center.y() - radius, 2.0 * radius, 2.0 * radius
+        ).toAlignedRect()
+
+    def _set_hover(self, point: QPointF | None) -> None:
+        if self._hover is not None:
+            self.canvas.update(self._hover_rect(self._hover))
+        self._hover = point
+        if point is not None:
+            self.canvas.update(self._hover_rect(point))
+
+    def _draw_source(self, painter: QPainter) -> None:
+        """Draw the source image over the canvas, clipped to the paint area."""
+        if self.zoom >= 1.0:
+            self._draw_layer(painter, self.source_image)
+            return
+        size = (self.canvas.width(), self.canvas.height())
+        if self._zoomed_out is None or self._zoomed_out[0] != size:
+            self._zoomed_out = (
+                size,
+                self.source_image.scaled(
+                    size[0],
+                    size[1],
+                    Qt.AspectRatioMode.IgnoreAspectRatio,
+                    Qt.TransformationMode.SmoothTransformation,
+                ),
+            )
+        painter.drawImage(0, 0, self._zoomed_out[1])
+
+    def _draw_layer(self, painter: QPainter, image: QImage) -> None:
+        """
+        Draw an image stretched over the whole canvas. The painter's clip
+        limits the work to the area being repainted.
+        """
+        painter.save()
+        painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
+        painter.scale(
+            self.canvas.width() / max(image.width(), 1),
+            self.canvas.height() / max(image.height(), 1),
+        )
+        painter.drawImage(0, 0, image)
+        painter.restore()
+
+    def paint_canvas(self, painter: QPainter, rect: QRect) -> None:
+        """
+        Paint the exposed canvas area: image, mask overlay, then any
+        in-progress stroke and the brush cursor.
+        """
+        if self.source_image.isNull():
+            painter.fillRect(rect, QColor(17, 17, 17))
+            return
+        self._draw_source(painter)
+        if self._overlay is not None:
+            self._draw_layer(painter, self._overlay)
+        if (
+            self._stroke_active
+            and self.tool == "brush"
+            and self._stroke_outline is not None
+        ):
+            if self.mask_visible:
+                # Show the stroke's final effect: the image without the
+                # overlay, re-tinted where the stroke will block spikes.
+                painter.save()
+                painter.setClipPath(self._stroke_outline)
+                self._draw_source(painter)
+                if self._stroke_blocks_spikes():
+                    painter.fillPath(
+                        self._stroke_outline,
+                        QColor(*MASK_OVERLAY_RGB, MASK_OVERLAY_ALPHA),
+                    )
+                painter.restore()
+            else:
+                # With the overlay hidden, show where the brush has been in
+                # the tool color, like the lasso outline.
+                color = QColor(
+                    self.ERASE_COLOR if self._stroke_erase else self.LASSO_COLOR
+                )
+                color.setAlpha(110)
+                painter.fillPath(self._stroke_outline, color)
+        if (
+            self._stroke_active
+            and self.tool == "lasso"
+            and len(self._stroke_points) > 1
+        ):
+            color = self.ERASE_COLOR if self._stroke_erase else self.LASSO_COLOR
+            painter.setPen(QPen(color, 2))
+            painter.drawPolyline(
+                QPolygonF([self._to_canvas(point) for point in self._stroke_points])
+            )
+        if self.tool == "brush" and self._hover is not None:
+            radius = self.brush_diameter * self.zoom / 2.0
+            painter.setRenderHint(QPainter.RenderHint.Antialiasing)
+            painter.setBrush(Qt.BrushStyle.NoBrush)
+            painter.setPen(QPen(QColor(0, 0, 0, 170), 3))
+            painter.drawEllipse(self._hover, radius, radius)
+            painter.setPen(
+                QPen(
+                    self.ERASE_COLOR if self._hover_erase else self.LASSO_COLOR,
+                    1,
+                )
+            )
+            painter.drawEllipse(self._hover, radius, radius)
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        if self.fit_mode:
+            self._layout_canvas()
+
+    def _layout_canvas(self) -> None:
+        """Size the canvas for the current zoom; painting happens on demand."""
+        if self.source_image.isNull():
+            return
+        if self.fit_mode:
+            available = self.viewport().size()
+            self.zoom = min(
+                available.width() / max(self.source_image.width(), 1),
+                available.height() / max(self.source_image.height(), 1),
+            )
+        self.canvas.resize(
+            max(1, int(round(self.source_image.width() * self.zoom))),
+            max(1, int(round(self.source_image.height() * self.zoom))),
+        )
+        if self._stroke_active and self.tool == "brush":
+            self._rebuild_stroke_outline()
+        self.canvas.update()
+
+
+class SpikeGeneratorWindow(QMainWindow):
+    """Main window: controls on the left, preview on the right."""
+
+    HIGHLIGHT_OPACITY = 0.85
+
+    def __init__(self, siril: s.SirilInterface):
+        super().__init__()
+        self.siril = siril
+        self.setWindowTitle(APP_TITLE)
+        self.resize(1220, 820)
+
+        with self.siril.image_lock():
+            image = self.siril.get_image()
+            if image is None or image.data is None:
+                raise RuntimeError("No image is currently loaded in Siril.")
+            raw = np.array(image.data, copy=True)
+
+        raw_hwc, self.layout = canonical_hwc(raw)
+        # Siril stores rows bottom-up (FITS convention). All processing runs in
+        # top-down display order so the preview, mask and spike angles match
+        # what Siril shows; on_push_done flips the result back.
+        self.raw_hwc = np.flipud(raw_hwc)
+        if self.raw_hwc.shape[2] not in (1, 3):
+            raise RuntimeError(
+                "RGBA and other multi-channel images are not supported. "
+                "Load a mono or RGB stars-only image."
+            )
+        self.base_full, self.scale = normalize_image(self.raw_hwc)
+        if self.scale.input_clipped:
+            self.siril.log(
+                f"{APP_TITLE}: the float image contains values outside 0..1. "
+                "They are clipped for processing, but pixels the spikes do "
+                "not touch are returned unchanged."
+            )
+
+        self.preview_base = resize_preview(self.base_full)
+        self.preview_scale = self.preview_base.shape[1] / self.base_full.shape[1]
+        # Display images for the original/processed toggle, so switching
+        # views never recomputes the spikes. The processed image is the
+        # latest finished preview; it is None until one arrives at the
+        # current resolution.
+        self._original_image = to_qimage(self.preview_base)
+        self._processed_image: QImage | None = None
+        # View state to restore when Space is released; None while Space is
+        # not held.
+        self._space_restore_view: bool | None = None
+
+        # Mask strokes in full-resolution coordinates; masks at any resolution
+        # are rasterized from these on demand. Each edit pushes the previous
+        # stroke tuple onto the undo history.
+        self.mask_strokes: tuple[MaskStroke, ...] = ()
+        self._mask_history: list[tuple[MaskStroke, ...]] = []
+        # Blocked-spikes mask at the preview resolution (1.0 = blocked), or
+        # None when nothing is blocked.
+        self.preview_mask: np.ndarray | None = None
+
+        self.viewer = ZoomPreview()
+        self._create_controls()
+        self._create_layout()
+
+        self.worker = SpikeWorker(self.base_full, self)
+        self.worker.status_changed.connect(self.on_worker_status)
+        self.worker.preview_done.connect(self.on_preview_done)
+        self.worker.preview_failed.connect(self.on_preview_failed)
+        self.worker.push_done.connect(self.on_push_done)
+        self.worker.push_failed.connect(self.on_push_failed)
+        self.worker.start()
+        self._preview_job_id = 0
+        # Space shows the original while held, wherever keyboard focus is.
+        QApplication.instance().installEventFilter(self)
+
+        self.timer = QTimer(self)
+        self.timer.setSingleShot(True)
+        self.timer.setInterval(240)
+        self.timer.timeout.connect(self.request_preview)
+
+        self._connect_signals()
+        self.update_spike_controls()
+        self.update_mask_enabled()
+        self.update_brush_size()
+        # The updates above schedule a preview; start it right away instead.
+        self.timer.stop()
+        self.request_preview()
+
+    # ----- construction ------------------------------------------------------
+
+    def _create_controls(self) -> None:
+        # Viewer toolbar.
+        self.fit_button = QPushButton("Fit to viewer")
+        self.fit_button.setToolTip(
+            "Fit the whole image in the viewer. Double-clicking the image does "
+            "the same."
+        )
+        self.preview_resolution_combo = QComboBox()
+        for label, max_side in (
+            ("Preview: 1200 px", 1200),
+            ("Preview: 1600 px", 1600),
+            ("Preview: 2400 px", 2400),
+            ("Preview: 3200 px", 3200),
+            ("Preview: Full resolution", 0),
+        ):
+            self.preview_resolution_combo.addItem(label, max_side)
+        self.preview_resolution_combo.setCurrentIndex(
+            self.preview_resolution_combo.findData(PREVIEW_MAX)
+        )
+        self.preview_resolution_combo.setToolTip(
+            "Size of the preview image. Lower resolutions update faster. Stars "
+            "are always selected from the full-resolution image, so every "
+            "preview resolution shows the same stars and spike brightness as "
+            "the pushed result."
+        )
+        self.show_original_button = QPushButton("Show original")
+        self.show_original_button.setCheckable(True)
+        self.show_original_button.setToolTip(
+            "Show the original image instead of the preview with spikes. Hold "
+            "Space to show it only while the key is down."
+        )
+
+        # Star selection.
+        self.min_diameter_control = NumericControl(1, 300, 1, 100, 0, " px")
+        self.feather_control = NumericControl(0.5, 40.0, 0.5, 40.0, 1, " px")
+        self.highlight_checkbox = QCheckBox("Highlight selected stars")
+        self.highlight_checkbox.setToolTip(
+            "Tint the stars that get spikes green in the preview. A fainter "
+            "tint means weaker spikes. The tint is never pushed to Siril."
+        )
+
+        # Spikes.
+        self.spike_count_combo = QComboBox()
+        for count in SPIKE_COUNTS:
+            self.spike_count_combo.addItem(f"{count} spikes", count)
+        self.spike_count_combo.setCurrentIndex(
+            self.spike_count_combo.findData(DEFAULT_SPIKE_COUNT)
+        )
+        self.angle_control = NumericControl(0.0, 120.0, 1.0, 0.0, 1, "°")
+        self.length_control = NumericControl(2.0, 600.0, 2.0, 400.0, 0, " px")
+        self.alternate_length_control = NumericControl(10, 200, 5, 100, 0, "%")
+        self.width_control = NumericControl(0.0, 10.0, 0.10, 2.0, 2, " px")
+        self.strength_control = NumericControl(0.0, 2.0, 0.05, 0.50, 2)
+
+        # Mask.
+        self.mask_enabled_checkbox = QCheckBox("Enable mask")
+        self.mask_enabled_checkbox.setToolTip(
+            "Use the painted mask to limit where spikes are added. While off, "
+            "the painted areas are kept but ignored."
+        )
+        self.mask_mode_combo = QComboBox()
+        self.mask_mode_combo.addItem("Exclude painted areas", "exclude")
+        self.mask_mode_combo.addItem("Include only painted areas", "include")
+
+        # Tool selection: exactly one of pan, lasso and brush is active.
+        self.pan_button = QPushButton("Pan")
+        self.lasso_button = QPushButton("Lasso")
+        self.brush_button = QPushButton("Brush")
+        self.mask_tool_group = QButtonGroup(self)
+        for tool_name, button in (
+            ("pan", self.pan_button),
+            ("lasso", self.lasso_button),
+            ("brush", self.brush_button),
+        ):
+            button.setCheckable(True)
+            button.setProperty("tool_name", tool_name)
+            self.mask_tool_group.addButton(button)
+        self.pan_button.setChecked(True)
+        self.pan_button.setToolTip(
+            "Drag the image to move around. Middle-drag pans with any tool."
+        )
+        self.lasso_button.setToolTip(
+            "Drag on the image to outline an area. Releasing closes the outline."
+        )
+        self.brush_button.setToolTip(
+            "Paint on the image with a round brush. [ and ] change the brush "
+            "size."
+        )
+
+        # Paint mode for the lasso and brush.
+        self.add_button = QPushButton("Add")
+        self.erase_button = QPushButton("Erase")
+        self.mask_paint_group = QButtonGroup(self)
+        for button in (self.add_button, self.erase_button):
+            button.setCheckable(True)
+            self.mask_paint_group.addButton(button)
+        self.add_button.setChecked(True)
+        self.add_button.setToolTip(
+            "Lasso and brush strokes add to the painted area. Hold Option/Alt "
+            "while starting a stroke to erase instead."
+        )
+        self.erase_button.setToolTip(
+            "Lasso and brush strokes remove from the painted area. Hold "
+            "Option/Alt while starting a stroke to add instead."
+        )
+
+        self.brush_size_control = NumericControl(
+            2, 1000, 1, DEFAULT_BRUSH_SIZE, 0, " px"
+        )
+        self.undo_mask_button = QPushButton("Undo")
+        self.undo_mask_button.setToolTip("Undo the last mask edit (Cmd/Ctrl+Z).")
+        self.clear_mask_button = QPushButton("Clear")
+        self.clear_mask_button.setToolTip(
+            "Remove all painted areas. Undo brings them back."
+        )
+        self.show_mask_checkbox = QCheckBox("Show mask overlay")
+        self.show_mask_checkbox.setToolTip(
+            "Tint the areas where spikes are blocked blue in the preview."
+        )
+
+        # Actions.
+        self.reset_button = QPushButton("Reset to defaults")
+        self.reset_button.setToolTip(
+            "Restore every control to its default value. Painted mask areas "
+            "are kept."
+        )
+        self.push_button = QPushButton("Push result to Siril")
+        self.push_button.setMinimumHeight(42)
+        self.push_button.setStyleSheet(
+            "QPushButton { background-color: #238636; color: white; "
+            "font-weight: bold; padding: 8px 16px; border-radius: 4px; }"
+            "QPushButton:disabled { background-color: #5c6f61; }"
+        )
+        self.push_button.setToolTip(
+            "Render the spikes on the full-resolution image and replace the "
+            "image in Siril. Siril's Undo restores the original."
+        )
+        self.close_button = QPushButton("Close")
+        self.close_button.setMinimumHeight(42)
+        self.close_button.setToolTip(
+            f"Close {APP_TITLE}. The image in Siril keeps whatever was last "
+            "pushed."
+        )
+
+    def add_form_row(
+        self, form: QFormLayout, label_text: str, field, tooltip: str
+    ) -> QLabel:
+        """Add a labeled row, showing ``tooltip`` on the label and the field."""
+        label = QLabel(label_text)
+        label.setToolTip(tooltip)
+        if isinstance(field, QWidget):
+            field.setToolTip(tooltip)
+        form.addRow(label, field)
+        self._form_labels.append(label)
+        return label
+
+    @staticmethod
+    def button_row(*buttons: QPushButton) -> QHBoxLayout:
+        row = QHBoxLayout()
+        row.setSpacing(4)
+        for button in buttons:
+            row.addWidget(button)
+        return row
+
+    def _create_layout(self) -> None:
+        # Row labels of every section, sized alike so the controls line up.
+        self._form_labels: list[QLabel] = []
+        identity = QLabel(
+            f"<div style='font-size: 22px; font-weight: bold;'>{APP_TITLE}</div>"
+            f"<div>Version {APP_VERSION} · {APP_AUTHOR}</div>"
+            "<div style='color: #8b949e;'>Based on Aster by "
+            "Panagiotis Stefos</div>"
+        )
+        identity.setTextFormat(Qt.TextFormat.RichText)
+        identity.setWordWrap(True)
+        identity.setStyleSheet("QLabel { padding: 6px 4px 4px 4px; }")
+        input_note = QLabel("Use a stretched (non-linear) stars-only image.")
+        input_note.setWordWrap(True)
+        input_note.setStyleSheet(
+            "QLabel { color: #d29922; font-weight: bold; padding: 0 4px 6px 4px; }"
+        )
+
+        selection_form = QFormLayout()
+        self.add_form_row(
+            selection_form,
+            "Minimum diameter",
+            self.min_diameter_control,
+            "Stars at least this wide get full spikes. Diameter is measured in "
+            "full-resolution pixels out to the faint edge of the star's halo.",
+        )
+        self.add_form_row(
+            selection_form,
+            "Cutoff feather",
+            self.feather_control,
+            "Stars up to this many pixels below the minimum diameter get "
+            "spikes that fade in with size.",
+        )
+        selection_form.addRow(self.highlight_checkbox)
+        self.selection_section = CollapsibleSection(
+            "Star selection", "Show or hide the star selection controls."
+        )
+        self.selection_section.set_content_layout(selection_form)
+
+        spikes_form = QFormLayout()
+        self.add_form_row(
+            spikes_form,
+            "Spike count",
+            self.spike_count_combo,
+            "Number of spikes around each star.",
+        )
+        self.add_form_row(
+            spikes_form,
+            "Angle",
+            self.angle_control,
+            "Rotation of the spike pattern, counter-clockwise from horizontal.",
+        )
+        self.add_form_row(
+            spikes_form,
+            "Length",
+            self.length_control,
+            "Spike length on the largest selected star, in full-resolution "
+            "pixels. Smaller stars get shorter spikes.",
+        )
+        self.alternate_length_label = self.add_form_row(
+            spikes_form,
+            "Alternate length",
+            self.alternate_length_control,
+            "Length of every other spike as a percentage of Length. Available "
+            "for 6- and 8-spike patterns.",
+        )
+        self.add_form_row(
+            spikes_form,
+            "Width",
+            self.width_control,
+            "Width of the spike lines in full-resolution pixels. 0 draws crisp "
+            "one-pixel lines; larger values draw softer, wider lines.",
+        )
+        self.add_form_row(
+            spikes_form,
+            "Strength",
+            self.strength_control,
+            "Spike brightness. Each star's spikes are also scaled by the "
+            "star's own brightness.",
+        )
+        self.spikes_section = CollapsibleSection(
+            "Spikes", "Show or hide the spike shape controls."
+        )
+        self.spikes_section.set_content_layout(spikes_form)
+
+        mask_form = QFormLayout()
+        self.add_form_row(
+            mask_form,
+            "Mode",
+            self.mask_mode_combo,
+            "Exclude: no spikes inside painted areas.\n"
+            "Include: spikes only inside painted areas; with nothing painted, "
+            "no spikes are added.",
+        )
+        self.add_form_row(
+            mask_form,
+            "Tool",
+            self.button_row(self.pan_button, self.lasso_button, self.brush_button),
+            "Choose how dragging on the image works: pan, outline an area, or "
+            "paint with a brush.",
+        )
+        self.add_form_row(
+            mask_form,
+            "Paint",
+            self.button_row(self.add_button, self.erase_button),
+            "Whether lasso and brush strokes add to or erase from the painted "
+            "area. Hold Option/Alt while starting a stroke to use the other.",
+        )
+        self.add_form_row(
+            mask_form,
+            "Brush size",
+            self.brush_size_control,
+            "Brush diameter in full-resolution pixels. [ and ] change it.",
+        )
+        mask_form.addRow(
+            self.button_row(self.undo_mask_button, self.clear_mask_button)
+        )
+        mask_form.addRow(self.show_mask_checkbox)
+        mask_help = QLabel(
+            "Choose Lasso or Brush, then draw on the image. Hold Option/Alt to "
+            "erase with either tool."
+        )
+        mask_help.setWordWrap(True)
+        mask_form.addRow(mask_help)
+        self.mask_section = CollapsibleSection(
+            "Mask", "Show or hide the mask controls.", expanded=False
+        )
+        self.mask_section.add_header_widget(self.mask_enabled_checkbox)
+        self.mask_section.set_content_layout(mask_form)
+
+        left = QVBoxLayout()
+        left.addWidget(identity)
+        left.addWidget(input_note)
+        left.addWidget(self.selection_section)
+        left.addWidget(self.spikes_section)
+        left.addWidget(self.mask_section)
+        left.addSpacing(6)
+        left.addWidget(self.reset_button)
+        left.addStretch(1)
+        left_widget = QWidget()
+        left_widget.setLayout(left)
+        # Size hints are only accurate once the style has polished the
+        # widgets (fonts, margins), so polish the panel before measuring it.
+        left_widget.ensurePolished()
+        label_width = max(label.sizeHint().width() for label in self._form_labels)
+        for label in self._form_labels:
+            label.setMinimumWidth(label_width)
+        left_scroll = QScrollArea()
+        left_scroll.setWidgetResizable(True)
+        left_scroll.setWidget(left_widget)
+        left_scroll.setFrameShape(QFrame.Shape.NoFrame)
+        left_scroll.setHorizontalScrollBarPolicy(
+            Qt.ScrollBarPolicy.ScrollBarAlwaysOff
+        )
+        # Wide enough for every section expanded, plus a vertical scroll bar,
+        # so nothing is ever clipped. Collapsed sections do not count toward
+        # size hints, so measure with the Mask section briefly expanded.
+        self.mask_section.set_expanded(True)
+        panel_width = max(
+            380,
+            left_widget.minimumSizeHint().width()
+            + left_scroll.verticalScrollBar().sizeHint().width(),
+        )
+        self.mask_section.set_expanded(False)
+        left_scroll.setMinimumWidth(panel_width)
+        left_scroll.setMaximumWidth(max(panel_width, 440))
+
+        toolbar = QHBoxLayout()
+        toolbar.addWidget(self.fit_button)
+        toolbar.addWidget(self.preview_resolution_combo)
+        toolbar.addWidget(self.show_original_button)
+        toolbar.addStretch(1)
+
+        actions = QHBoxLayout()
+        actions.addStretch(1)
+        actions.addWidget(self.close_button)
+        actions.addWidget(self.push_button)
+
+        viewer_column = QVBoxLayout()
+        viewer_column.addLayout(toolbar)
+        viewer_column.addWidget(self.viewer, 1)
+        viewer_column.addLayout(actions)
+
+        root = QHBoxLayout()
+        root.addWidget(left_scroll, 0)
+        root.addLayout(viewer_column, 1)
+        central = QWidget()
+        central.setLayout(root)
+        self.setCentralWidget(central)
+
+        # Create the status bar up front so status messages do not shift the
+        # layout when they first appear.
+        hint = QLabel("Space: show original  ·  Double-click: fit  ·  Wheel: zoom")
+        hint.setStyleSheet("QLabel { color: palette(mid); padding-right: 6px; }")
+        self.statusBar().addPermanentWidget(hint)
+
+    def _connect_signals(self) -> None:
+        for control in self.spike_setting_controls():
+            if isinstance(control, QComboBox):
+                control.currentIndexChanged.connect(self.schedule_preview)
+            elif isinstance(control, QCheckBox):
+                control.stateChanged.connect(self.schedule_preview)
+            else:
+                control.valueChanged.connect(self.schedule_preview)
+        self.spike_count_combo.currentIndexChanged.connect(
+            self.update_spike_controls
+        )
+
+        self.viewer.stroke_committed_callback = self.on_mask_stroke
+        self.viewer.stroke_withdrawn_callback = self.undo_mask_edit
+        self.mask_enabled_checkbox.toggled.connect(self.update_mask_enabled)
+        self.mask_tool_group.buttonToggled.connect(self.on_mask_tool_toggled)
+        self.erase_button.toggled.connect(self.viewer.set_erase_mode)
+        self.brush_size_control.valueChanged.connect(self.update_brush_size)
+        self.mask_mode_combo.currentIndexChanged.connect(self.on_mask_mode_changed)
+        self.undo_mask_button.clicked.connect(self.undo_mask_edit)
+        self.clear_mask_button.clicked.connect(self.clear_mask)
+        self.show_mask_checkbox.toggled.connect(self.viewer.set_mask_visible)
+        QShortcut(QKeySequence.StandardKey.Undo, self).activated.connect(
+            self.on_undo_shortcut
+        )
+        QShortcut(QKeySequence("["), self).activated.connect(
+            lambda: self.step_brush_size(1.0 / BRUSH_SIZE_STEP)
+        )
+        QShortcut(QKeySequence("]"), self).activated.connect(
+            lambda: self.step_brush_size(BRUSH_SIZE_STEP)
+        )
+
+        self.preview_resolution_combo.currentIndexChanged.connect(
+            self.update_preview_resolution
+        )
+        self.show_original_button.toggled.connect(self.update_show_original)
+        self.fit_button.clicked.connect(self.viewer.fit_to_viewer)
+        self.reset_button.clicked.connect(self.reset_controls)
+        self.push_button.clicked.connect(self.push_to_siril)
+        self.close_button.clicked.connect(self.close)
+
+    def spike_setting_controls(self) -> tuple:
+        """Controls whose changes alter the spikes or their highlight."""
+        return (
+            self.min_diameter_control,
+            self.feather_control,
+            self.highlight_checkbox,
+            self.spike_count_combo,
+            self.angle_control,
+            self.length_control,
+            self.alternate_length_control,
+            self.width_control,
+            self.strength_control,
+        )
+
+    # ----- window events -------------------------------------------------------
+
+    def closeEvent(self, event) -> None:
+        QApplication.instance().removeEventFilter(self)
+        self.worker.stop()
+        super().closeEvent(event)
+
+    def eventFilter(self, watched, event) -> bool:
+        """
+        Hold Space to show the original image. The key is consumed while this
+        window is active so it never also presses a focused button, toggles a
+        checkbox or edits a value box.
+        """
+        etype = event.type()
+        if (
+            etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
+            and event.key() == Qt.Key.Key_Space
+            and self.isActiveWindow()
+            and QApplication.activePopupWidget() is None
+        ):
+            if not event.isAutoRepeat():
+                if etype == QEvent.Type.KeyPress:
+                    self.begin_original_peek()
+                else:
+                    self.end_original_peek()
+            return True
+        if etype == QEvent.Type.WindowDeactivate and watched is self:
+            # The key release goes elsewhere once the window loses focus.
+            self.end_original_peek()
+        return super().eventFilter(watched, event)
+
+    def begin_original_peek(self) -> None:
+        if self._space_restore_view is not None:
+            return
+        self._space_restore_view = self.show_original_button.isChecked()
+        self.show_original_button.setChecked(True)
+
+    def end_original_peek(self) -> None:
+        if self._space_restore_view is None:
+            return
+        restore_view = self._space_restore_view
+        self._space_restore_view = None
+        self.show_original_button.setChecked(restore_view)
+
+    # ----- spike controls ------------------------------------------------------
+
+    def alternating_spikes_selected(self) -> bool:
+        return self.spike_count_combo.currentData() in ALTERNATING_SPIKE_COUNTS
+
+    def update_spike_controls(self, *_args) -> None:
+        alternate_enabled = self.alternating_spikes_selected()
+        self.alternate_length_control.setEnabled(alternate_enabled)
+        self.alternate_length_label.setEnabled(alternate_enabled)
+
+    def spike_parameters(self, preview: bool = False) -> dict:
+        # All sizes are in full-resolution pixels; render_scale converts
+        # spike length and width to the preview resolution.
+        return {
+            "min_diameter": max(1.0, self.min_diameter_control.value()),
+            "feather": max(0.1, self.feather_control.value()),
+            "strength": self.strength_control.value(),
+            "length": max(2.0, self.length_control.value()),
+            "width": max(0.0, self.width_control.value()),
+            "angle": self.angle_control.value(),
+            "spike_count": int(self.spike_count_combo.currentData()),
+            # 4-spike patterns always use uniform spike lengths.
+            "alternate_length_ratio": (
+                self.alternate_length_control.value() / 100.0
+                if self.alternating_spikes_selected()
+                else 1.0
+            ),
+            "render_scale": self.preview_scale if preview else 1.0,
+        }
+
+    def reset_controls(self) -> None:
+        for control in (
+            self.min_diameter_control,
+            self.feather_control,
+            self.angle_control,
+            self.length_control,
+            self.alternate_length_control,
+            self.width_control,
+            self.strength_control,
+            self.brush_size_control,
+        ):
+            control.setValue(control.default_value)
+        self.spike_count_combo.setCurrentIndex(
+            self.spike_count_combo.findData(DEFAULT_SPIKE_COUNT)
+        )
+        self.highlight_checkbox.setChecked(False)
+        self.mask_enabled_checkbox.setChecked(False)
+        self.mask_section.set_expanded(False)
+        self.mask_mode_combo.setCurrentIndex(
+            self.mask_mode_combo.findData("exclude")
+        )
+        self.pan_button.setChecked(True)
+        self.add_button.setChecked(True)
+        self.show_mask_checkbox.setChecked(False)
+        self.show_original_button.setChecked(False)
+        self.preview_resolution_combo.setCurrentIndex(
+            self.preview_resolution_combo.findData(PREVIEW_MAX)
+        )
+        self.schedule_preview()
+
+    # ----- mask editing ----------------------------------------------------------
+
+    def mask_enabled(self) -> bool:
+        return self.mask_enabled_checkbox.isChecked()
+
+    def mask_include_mode(self) -> bool:
+        return self.mask_mode_combo.currentData() == "include"
+
+    def blocked_mask(
+        self, shape: tuple[int, int], scale: float
+    ) -> np.ndarray | None:
+        """
+        Mask of areas where spikes are blocked (1.0 = blocked) at the given
+        resolution, or None when nothing is blocked or the mask is off.
+        """
+        if not self.mask_enabled():
+            return None
+        painted = rasterize_mask(self.mask_strokes, shape, scale)
+        if self.mask_include_mode():
+            if painted is None:
+                return np.ones(shape, dtype=np.float32)
+            return 1.0 - painted
+        return painted
+
+    def update_mask_enabled(self, *_args) -> None:
+        """
+        Apply the Enable mask setting. Enabling opens the Mask section;
+        disabling returns to the Pan tool and grays out the mask controls,
+        keeping the painted areas for later.
+        """
+        enabled = self.mask_enabled()
+        if enabled:
+            self.mask_section.set_expanded(True)
+        else:
+            self.pan_button.setChecked(True)
+        self.mask_section.content.setEnabled(enabled)
+        self.mask_changed()
+
+    def on_mask_stroke(
+        self, kind: str, points: list[tuple[float, float]], erase: bool
+    ) -> None:
+        # Strokes arrive in preview coordinates; store them in
+        # full-resolution coordinates.
+        inverse = 1.0 / max(self.preview_scale, 1e-9)
+        stroke = MaskStroke(
+            kind=kind,
+            points=tuple((x * inverse, y * inverse) for x, y in points),
+            erase=erase,
+            diameter=self.brush_size_control.value() if kind == "brush" else 0.0,
+        )
+        self.apply_mask_edit(self.mask_strokes + (stroke,))
+
+    def apply_mask_edit(self, strokes: tuple[MaskStroke, ...]) -> None:
+        self._mask_history.append(self.mask_strokes)
+        self.mask_strokes = strokes
+        self.mask_changed()
+
+    def undo_mask_edit(self) -> None:
+        if not self._mask_history:
+            return
+        self.mask_strokes = self._mask_history.pop()
+        self.mask_changed()
+
+    def on_undo_shortcut(self) -> None:
+        if self.mask_enabled():
+            self.undo_mask_edit()
+
+    def clear_mask(self) -> None:
+        if self.mask_strokes:
+            self.apply_mask_edit(())
+
+    def mask_changed(self) -> None:
+        self.refresh_mask_overlay()
+        self.update_mask_buttons()
+        self.schedule_preview()
+
+    def refresh_mask_overlay(self) -> None:
+        self.preview_mask = self.blocked_mask(
+            self.preview_base.shape[:2], self.preview_scale
+        )
+        self.viewer.set_blocked_mask(self.preview_mask)
+
+    def update_mask_buttons(self) -> None:
+        self.undo_mask_button.setEnabled(bool(self._mask_history))
+        self.clear_mask_button.setEnabled(bool(self.mask_strokes))
+
+    def on_mask_mode_changed(self, *_args) -> None:
+        self.viewer.set_include_mode(self.mask_include_mode())
+        self.refresh_mask_overlay()
+        self.schedule_preview()
+
+    def on_mask_tool_toggled(self, button: QPushButton, checked: bool) -> None:
+        if not checked:
+            return
+        self.viewer.set_tool(button.property("tool_name"))
+
+    def update_brush_size(self, *_args) -> None:
+        self.viewer.set_brush_diameter(
+            self.brush_size_control.value() * self.preview_scale
+        )
+
+    def step_brush_size(self, factor: float) -> None:
+        if not self.mask_enabled():
+            return
+        self.brush_size_control.setValue(
+            float(
+                np.clip(
+                    round(self.brush_size_control.value() * factor),
+                    self.brush_size_control.spin.minimum(),
+                    self.brush_size_control.spin.maximum(),
+                )
+            )
+        )
+
+    # ----- preview ---------------------------------------------------------------
+
+    def schedule_preview(self, *_args) -> None:
+        self.timer.start()
+
+    def on_worker_status(self, message: str) -> None:
+        if message:
+            self.statusBar().showMessage(message)
+        else:
+            self.statusBar().clearMessage()
+
+    def update_preview_resolution(self, *_args) -> None:
+        requested = int(self.preview_resolution_combo.currentData())
+        max_side = max(self.base_full.shape[:2]) if requested == 0 else requested
+        self.preview_base = resize_preview(self.base_full, max_side)
+        self.preview_scale = self.preview_base.shape[1] / self.base_full.shape[1]
+        self._original_image = to_qimage(self.preview_base)
+        self._processed_image = None
+        if self.show_original_button.isChecked():
+            self.show_current_view()
+        self.refresh_mask_overlay()
+        self.update_brush_size()
+        self.schedule_preview()
+
+    def update_show_original(self, checked: bool) -> None:
+        self.show_original_button.setText(
+            "Showing original" if checked else "Show original"
+        )
+        self.show_current_view()
+
+    def show_current_view(self) -> None:
+        """
+        Show the original or the latest processed preview. Until a processed
+        preview exists at the current resolution, the original stands in.
+        """
+        if self.show_original_button.isChecked() or self._processed_image is None:
+            self.viewer.set_source_image(self._original_image)
+        else:
+            self.viewer.set_source_image(self._processed_image)
+
+    def request_preview(self) -> None:
+        self._preview_job_id += 1
+        self.worker.submit_preview(
+            self._preview_job_id,
+            dict(
+                base_rgb=self.preview_base,
+                blocked_mask=self.preview_mask,
+                **self.spike_parameters(preview=True),
+            ),
+        )
+
+    def on_preview_done(
+        self, job_id: int, result: np.ndarray, selection: np.ndarray
+    ) -> None:
+        if job_id != self._preview_job_id:
+            return
+        self.statusBar().clearMessage()
+
+        shown = result
+        if self.highlight_checkbox.isChecked():
+            shown = (
+                np.repeat(shown, 3, axis=2) if shown.shape[2] == 1 else shown.copy()
+            )
+            alpha = np.clip(
+                selection * self.HIGHLIGHT_OPACITY, 0.0, self.HIGHLIGHT_OPACITY
+            )
+            shown[..., 0] *= 1.0 - alpha
+            shown[..., 1] = shown[..., 1] * (1.0 - alpha) + alpha
+            shown[..., 2] *= 1.0 - alpha
+
+        self._processed_image = to_qimage(shown)
+        if not self.show_original_button.isChecked():
+            self.viewer.set_source_image(self._processed_image)
+
+    def on_preview_failed(self, job_id: int, message: str) -> None:
+        if job_id != self._preview_job_id:
+            return
+        self.statusBar().showMessage(f"Preview error: {message}")
+
+    # ----- push --------------------------------------------------------------------
+
+    def push_to_siril(self) -> None:
+        self.push_button.setEnabled(False)
+        self.push_button.setText("Rendering full resolution…")
+        self.worker.submit_push(
+            dict(
+                base_rgb=self.base_full,
+                blocked_mask=self.blocked_mask(self.base_full.shape[:2], 1.0),
+                **self.spike_parameters(preview=False),
+            )
+        )
+
+    def on_push_done(self, result: np.ndarray) -> None:
+        try:
+            output_hwc = apply_effect_delta(
+                self.raw_hwc, self.base_full, result, self.scale
+            )
+            # Return to Siril's bottom-up row order.
+            output = restore_layout(np.flipud(output_hwc), self.layout)
+
+            with self.siril.image_lock():
+                current = self.siril.get_image()
+                if current is None or current.data is None:
+                    raise RuntimeError("The Siril image is no longer available.")
+                if np.asarray(current.data).shape != output.shape:
+                    raise RuntimeError(
+                        f"The image loaded in Siril changed size while "
+                        f"{APP_TITLE} was open."
+                    )
+                self.siril.undo_save_state("Star spikes")
+                self.siril.set_image_pixeldata(np.ascontiguousarray(output))
+
+            self.siril.log(f"{APP_TITLE}: spikes pushed to Siril.")
+            QMessageBox.information(
+                self,
+                APP_TITLE,
+                "The full-resolution result was pushed to Siril.\n"
+                "Use Save As in Siril to save it as FITS or TIFF.",
+            )
+        except Exception as exc:
+            self.siril.log(f"{APP_TITLE} error: {exc}")
+            QMessageBox.critical(self, APP_TITLE, f"Could not push the result:\n\n{exc}")
+        finally:
+            self.push_button.setEnabled(True)
+            self.push_button.setText("Push result to Siril")
+
+    def on_push_failed(self, message: str) -> None:
+        self.siril.log(f"{APP_TITLE} error: {message}")
+        QMessageBox.critical(
+            self, APP_TITLE, f"Could not compute the result:\n\n{message}"
+        )
+        self.push_button.setEnabled(True)
+        self.push_button.setText("Push result to Siril")
+
+
+def main() -> int:
+    siril = s.SirilInterface()
+    try:
+        siril.connect()
+        siril.cmd("requires", "1.4.0")
+
+        # Siril 1.4 runs scripts in their own process, so this script always
+        # owns the Qt event loop.
+        app = QApplication.instance()
+        if app is None:
+            app = QApplication(sys.argv)
+
+        window = SpikeGeneratorWindow(siril)
+        window.show()
+        window.raise_()
+        window.activateWindow()
+
+        return app.exec()
+
+    except Exception as exc:
+        message = f"{exc}\n\n{traceback.format_exc()}"
+        try:
+            siril.error_messagebox(APP_TITLE, message[:1000])
+        except Exception:
+            print(message, file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
