@@ -118,7 +118,7 @@ without discarding them.
 | Input | Action |
 |---|---|
 | Hold Space | Show the original image while held. |
-| Mouse wheel | Zoom in and out. |
+| Mouse wheel | Zoom in and out, keeping the point under the pointer in place. |
 | Double-click | Fit the image to the viewer. |
 | Left drag (Pan tool) | Pan. |
 | Middle drag | Pan with any tool. |

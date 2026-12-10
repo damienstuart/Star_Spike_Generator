@@ -41,7 +41,7 @@ def load_script() -> types.ModuleType:
 
 ssg = load_script()
 
-from PyQt6.QtCore import QEvent, QPoint, Qt  # noqa: E402
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PyQt6.QtGui import QImage, QKeyEvent  # noqa: E402
 from PyQt6.QtTest import QTest  # noqa: E402
 from PyQt6.QtWidgets import QApplication  # noqa: E402
@@ -196,10 +196,9 @@ class WindowDriver:
     # ----- mouse -------------------------------------------------------------------
 
     def viewport_pos(self, px: float, py: float) -> QPoint:
-        """Viewport position of a preview-pixel coordinate."""
-        zoom = self.viewer.zoom
-        on_canvas = QPoint(int(round(px * zoom)), int(round(py * zoom)))
-        return self.viewer.canvas.mapTo(self.viewer.viewport(), on_canvas)
+        """Viewport position of a preview-pixel coordinate, in whole pixels."""
+        position = self.viewer.view_point(QPointF(px, py))
+        return QPoint(int(round(position.x())), int(round(position.y())))
 
     def near_center(self, dx: int = 0, dy: int = 0) -> QPoint:
         return self.viewer.viewport().rect().center() + QPoint(dx, dy)
@@ -241,9 +240,20 @@ class WindowDriver:
         self.app.processEvents()
 
     def zoom_in(self, zoom: float = 3.0) -> None:
-        self.viewer.fit_mode = False
-        self.viewer.zoom = zoom
-        self.viewer._layout_canvas()
+        """Zoom about the middle of the view."""
+        self.viewer.set_zoom(zoom)
+        self.app.processEvents()
+
+    def center_on(self, fx: float, fy: float) -> None:
+        """Pan so the given fraction of the image is in the middle of the view."""
+        viewer = self.viewer
+        image = viewer.source_image
+        middle = viewer.viewport().rect()
+        viewer.offset = QPointF(
+            middle.width() / 2.0 - fx * image.width() * viewer.zoom,
+            middle.height() / 2.0 - fy * image.height() * viewer.zoom,
+        )
+        viewer.viewport().update()
         self.app.processEvents()
 
     def is_fitted(self) -> bool:

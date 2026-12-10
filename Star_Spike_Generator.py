@@ -65,7 +65,6 @@ from scipy import ndimage as ndi
 from scipy.special import ndtr
 from PyQt6.QtCore import (
     QEvent,
-    QPoint,
     QPointF,
     QRect,
     QRectF,
@@ -1560,36 +1559,42 @@ class CollapsibleSection(QWidget):
 
 class PreviewCanvas(QWidget):
     """
-    Widget sized to the zoomed image. Each paint event draws only the exposed
-    area, so zooming and scrolling cost the same at any zoom level.
+    The viewer's drawing surface. It fills the viewer, paints only the
+    exposed area, and leaves all mouse input to the viewer's event filter.
     """
 
     def __init__(self, viewer: ZoomPreview):
-        super().__init__()
+        super().__init__(viewer)
         self._viewer = viewer
         # Every exposed pixel is painted, so Qt can skip erasing first.
         self.setAttribute(Qt.WidgetAttribute.WA_OpaquePaintEvent)
-        # All mouse input is handled by the viewport's event filter.
-        self.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
+        self.setMouseTracking(True)
 
     def paintEvent(self, event) -> None:
         painter = QPainter(self)
         try:
-            self._viewer.paint_canvas(painter, event.rect())
+            self._viewer.paint_view(painter, event.rect())
         finally:
             painter.end()
 
 
-class ZoomPreview(QScrollArea):
+class ZoomPreview(QWidget):
     """
-    Scrollable viewer with wheel zoom, panning and mask editing tools.
+    Image viewer with wheel zoom, panning and mask editing tools.
+
+    The view is a zoom factor and an offset, the position of the image's
+    top-left corner in the view, both kept in floating point. There are no
+    scroll bars. Wheel zoom keeps the image point under the pointer fixed,
+    and panning can move the image until its edge reaches the middle of the
+    view.
 
     Tools: "pan" (left-drag pans), "lasso" (drag a closed region) and
     "brush" (paint with a round brush). Middle-drag, or left-drag with the
     pan key held (Command on macOS, Ctrl elsewhere), pans with any tool, and
     a left double-click fits the image to the viewer with any tool; a dot the
     brush painted on the double-click's first click is withdrawn through
-    ``stroke_withdrawn_callback()``. Finished strokes are reported in preview-pixel coordinates through
+    ``stroke_withdrawn_callback()``. Finished strokes are reported in
+    preview-pixel coordinates through
     ``stroke_committed_callback(kind, points, erase)``; the window owns the
     mask and hands back the blocked-spikes mask for display.
 
@@ -1602,6 +1607,7 @@ class ZoomPreview(QScrollArea):
     touch.
     """
 
+    BACKGROUND = QColor(17, 17, 17)
     LASSO_COLOR = QColor(70, 170, 255)
     ERASE_COLOR = QColor(255, 150, 60)
     # Zoom limits, in screen pixels per preview pixel.
@@ -1613,27 +1619,22 @@ class ZoomPreview(QScrollArea):
 
     def __init__(self):
         super().__init__()
-        # Canvas coordinates are preview-pixel coordinates times the zoom.
-        self.canvas = PreviewCanvas(self)
-        self.setWidget(self.canvas)
-        self.setWidgetResizable(False)
-        self.setAlignment(Qt.AlignmentFlag.AlignCenter)
+        self._view = PreviewCanvas(self)
+        self._view.installEventFilter(self)
         self.setMinimumSize(600, 500)
-        self.setStyleSheet("background: #111; border: none;")
-        self.viewport().installEventFilter(self)
-        self.viewport().setMouseTracking(True)
         self.source_image = QImage()
         # Area-averaged source at the current zoom, for zoom < 1, keyed by
-        # canvas size.
+        # its size.
         self._zoomed_out: tuple[tuple[int, int], QImage] | None = None
         # Mask overlay layer at the preview resolution.
         self._overlay: QImage | None = None
         self.zoom = 1.0
+        # View position of the image's top-left corner.
+        self.offset = QPointF(0.0, 0.0)
         self.fit_mode = True
         self.dragging = False
-        self.drag_start = QPoint()
-        self.h_start = 0
-        self.v_start = 0
+        self._drag_start = QPointF()
+        self._offset_start = QPointF()
         self.tool = "pan"
         self.erase_mode = False
         # In include mode painted areas allow spikes; this only changes how
@@ -1651,14 +1652,20 @@ class ZoomPreview(QScrollArea):
         self._stroke_active = False
         self._stroke_erase = False
         self._stroke_points: list[QPointF] = []  # preview pixel coordinates
-        self._stroke_outline: QPainterPath | None = None  # canvas coordinates
-        self._hover: QPointF | None = None  # brush cursor, canvas coordinates
+        # Zoomed image coordinates: preview pixels times the zoom, drawn with
+        # the painter moved to the offset.
+        self._stroke_outline: QPainterPath | None = None
+        self._hover: QPointF | None = None  # brush cursor, view coordinates
         self._hover_erase = False
-        # Last mouse position over the viewport (viewport coordinates), or
-        # None while the mouse is elsewhere.
-        self._pointer: QPoint | None = None
+        # Last mouse position over the view, or None while the mouse is
+        # elsewhere.
+        self._pointer: QPointF | None = None
         self._pan_key_held = False
         self._update_pointer_feedback()
+
+    def viewport(self) -> QWidget:
+        """The widget that shows the image and receives mouse input."""
+        return self._view
 
     # ----- state setters -------------------------------------------------
 
@@ -1678,14 +1685,18 @@ class ZoomPreview(QScrollArea):
         )
         keep_view = resized and not self.fit_mode
         if keep_view:
-            view_center = self._view_center_fraction()
+            center = self._view_center()
+            image_center = self.image_point(center)
+            fraction = (
+                image_center.x() / previous.width(),
+                image_center.y() / previous.height(),
+            )
         if resized:
             ratio = image.width() / previous.width()
             self._stroke_points = [
                 QPointF(point.x() * ratio, point.y() * ratio)
                 for point in self._stroke_points
             ]
-            self._set_hover(None)
             self.brush_diameter = max(self.brush_diameter * ratio, 0.5)
         self.source_image = image
         self._zoomed_out = None
@@ -1694,38 +1705,21 @@ class ZoomPreview(QScrollArea):
         if self._overlay is None or self._overlay.size() != image.size():
             self._rebuild_overlay()
         if keep_view:
-            self.zoom = float(
+            zoom = float(
                 np.clip(
                     self.zoom * previous.width() / image.width(),
                     self.MIN_ZOOM,
                     self.MAX_ZOOM,
                 )
             )
-        self._layout_canvas()
-        if keep_view:
-            self._center_view_on(view_center)
-        self.canvas.update()
-
-    def _view_center_fraction(self) -> tuple[float, float]:
-        """Viewport center as a fraction of the image's width and height."""
-        viewport = self.viewport()
-        center = self.canvas.mapFrom(
-            viewport, QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
-        )
-        return (
-            center.x() / max(self.canvas.width(), 1),
-            center.y() / max(self.canvas.height(), 1),
-        )
-
-    def _center_view_on(self, fraction: tuple[float, float]) -> None:
-        """Scroll so the given fraction of the image is at the viewport center."""
-        viewport = self.viewport()
-        self.horizontalScrollBar().setValue(
-            int(round(fraction[0] * self.canvas.width() - viewport.width() / 2.0))
-        )
-        self.verticalScrollBar().setValue(
-            int(round(fraction[1] * self.canvas.height() - viewport.height() / 2.0))
-        )
+            self._place(
+                zoom,
+                QPointF(fraction[0] * image.width(), fraction[1] * image.height()),
+                center,
+            )
+        elif self.fit_mode:
+            self._apply_fit()
+        self._view_changed()
 
     def set_tool(self, tool: str) -> None:
         self._cancel_stroke()
@@ -1761,17 +1755,37 @@ class ZoomPreview(QScrollArea):
     def set_blocked_mask(self, mask: np.ndarray | None) -> None:
         self.blocked_mask = mask
         self._rebuild_overlay()
-        self.canvas.update()
+        self._view.update()
 
     def set_mask_visible(self, visible: bool) -> None:
         self.mask_visible = bool(visible)
         self._rebuild_overlay()
-        self.canvas.update()
+        self._view.update()
 
     def fit_to_viewer(self) -> None:
         self.fit_mode = True
-        self._layout_canvas()
-        self.canvas.update()
+        self._apply_fit()
+        self._view_changed()
+
+    def set_zoom(self, zoom: float, anchor: QPointF | None = None) -> None:
+        """
+        Zoom to ``zoom``, within the zoom limits, keeping the image point at
+        view position ``anchor`` (the view center by default) where it is.
+        Over the background the nearest image point is kept instead, so the
+        image never zooms away out of view.
+        """
+        if self.source_image.isNull():
+            return
+        anchor = self._view_center() if anchor is None else QPointF(anchor)
+        image_anchor = self.source_point(anchor)
+        view_anchor = self.view_point(image_anchor)
+        self.fit_mode = False
+        self._place(
+            float(np.clip(zoom, self.MIN_ZOOM, self.MAX_ZOOM)),
+            image_anchor,
+            view_anchor,
+        )
+        self._view_changed()
 
     def _rebuild_overlay(self) -> None:
         mask = self.blocked_mask
@@ -1785,49 +1799,114 @@ class ZoomPreview(QScrollArea):
         else:
             self._overlay = mask_overlay_image(mask)
 
+    # ----- view geometry ---------------------------------------------------
+
+    def _view_center(self) -> QPointF:
+        return QPointF(self._view.width() / 2.0, self._view.height() / 2.0)
+
+    def _place(self, zoom: float, image_point: QPointF, view_point: QPointF) -> None:
+        """Set the zoom and put ``image_point`` at view position ``view_point``."""
+        self.zoom = zoom
+        self.offset = QPointF(
+            view_point.x() - image_point.x() * zoom,
+            view_point.y() - image_point.y() * zoom,
+        )
+
+    def _apply_fit(self) -> None:
+        """Zoom to show the whole image, centered."""
+        if self.source_image.isNull():
+            return
+        width, height = self._view.width(), self._view.height()
+        image_width, image_height = self.source_image.width(), self.source_image.height()
+        self.zoom = max(min(width / image_width, height / image_height), 1e-6)
+        self.offset = QPointF(
+            (width - image_width * self.zoom) / 2.0,
+            (height - image_height * self.zoom) / 2.0,
+        )
+
+    def _clamped_offset(self, offset: QPointF) -> QPointF:
+        """
+        Limit panning so the image still covers the middle of the view. An
+        offset outside that range, which zooming near the edge of the view
+        can leave, stays allowed for the drag that starts from it.
+        """
+        limited = []
+        for value, start, view_extent, image_extent in (
+            (
+                offset.x(),
+                self._offset_start.x(),
+                self._view.width(),
+                self.source_image.width() * self.zoom,
+            ),
+            (
+                offset.y(),
+                self._offset_start.y(),
+                self._view.height(),
+                self.source_image.height() * self.zoom,
+            ),
+        ):
+            middle = view_extent / 2.0
+            low = min(middle - image_extent, start)
+            high = max(middle, start)
+            limited.append(float(np.clip(value, low, high)))
+        return QPointF(*limited)
+
+    def _view_changed(self) -> None:
+        """Rebuild zoom-dependent drawing state and repaint the view."""
+        if self._stroke_active and self.tool == "brush":
+            self._rebuild_stroke_outline()
+        self._view.update()
+
+    def resizeEvent(self, event) -> None:
+        super().resizeEvent(event)
+        old_center = self._view_center()
+        self._view.setGeometry(self.rect())
+        if self.fit_mode:
+            self._apply_fit()
+        else:
+            # Keep the image point at the middle of the view in the middle.
+            self.offset = self.offset + (self._view_center() - old_center)
+        self._view_changed()
+
     # ----- coordinates ---------------------------------------------------
 
-    def source_point(self, viewport_point: QPoint) -> QPointF:
-        """Map a viewport position to preview-pixel coordinates."""
-        canvas_point = self.canvas.mapFrom(self.viewport(), viewport_point)
-        zoom = max(self.zoom, 1e-6)
+    def image_point(self, view_point: QPointF) -> QPointF:
+        """Preview-pixel coordinates of a view position."""
+        zoom = max(self.zoom, 1e-9)
         return QPointF(
-            float(np.clip(canvas_point.x() / zoom, 0.0, self.source_image.width())),
-            float(np.clip(canvas_point.y() / zoom, 0.0, self.source_image.height())),
+            (view_point.x() - self.offset.x()) / zoom,
+            (view_point.y() - self.offset.y()) / zoom,
+        )
+
+    def view_point(self, image_point: QPointF) -> QPointF:
+        """View position of preview-pixel coordinates."""
+        return QPointF(
+            self.offset.x() + image_point.x() * self.zoom,
+            self.offset.y() + image_point.y() * self.zoom,
+        )
+
+    def source_point(self, view_point: QPointF) -> QPointF:
+        """Preview-pixel coordinates of a view position, limited to the image."""
+        point = self.image_point(QPointF(view_point))
+        return QPointF(
+            float(np.clip(point.x(), 0.0, self.source_image.width())),
+            float(np.clip(point.y(), 0.0, self.source_image.height())),
         )
 
     def _to_canvas(self, point: QPointF) -> QPointF:
+        """Zoomed image coordinates, used while the painter is at the offset."""
         return QPointF(point.x() * self.zoom, point.y() * self.zoom)
 
     # ----- mouse handling ------------------------------------------------
 
     def eventFilter(self, watched, event) -> bool:
-        if watched is not self.viewport():
+        if watched is not self._view:
             return super().eventFilter(watched, event)
         etype = event.type()
         if etype == QEvent.Type.Wheel and not self.source_image.isNull():
             steps = event.angleDelta().y() / 120.0
             if steps:
-                position = event.position()
-                # Canvas coordinates include the centring offset, so the
-                # zoom stays anchored even when the image is smaller than
-                # the viewport.
-                canvas_point = self.canvas.mapFrom(
-                    self.viewport(), position.toPoint()
-                )
-                old_zoom = self.zoom
-                self.fit_mode = False
-                self.zoom = float(
-                    np.clip(self.zoom * (1.2 ** steps), self.MIN_ZOOM, self.MAX_ZOOM)
-                )
-                ratio = self.zoom / max(old_zoom, 1e-6)
-                self._layout_canvas()
-                self.horizontalScrollBar().setValue(
-                    int(canvas_point.x() * ratio - position.x())
-                )
-                self.verticalScrollBar().setValue(
-                    int(canvas_point.y() * ratio - position.y())
-                )
+                self.set_zoom(self.zoom * (1.2 ** steps), event.position())
                 return True
         elif etype == QEvent.Type.MouseButtonPress:
             button = event.button()
@@ -1845,11 +1924,12 @@ class ZoomPreview(QScrollArea):
                 self._begin_stroke(event)
                 return True
         elif etype == QEvent.Type.MouseMove:
-            self._pointer = event.position().toPoint()
+            self._pointer = event.position()
             if self.dragging:
-                delta = event.position().toPoint() - self.drag_start
-                self.horizontalScrollBar().setValue(self.h_start - delta.x())
-                self.verticalScrollBar().setValue(self.v_start - delta.y())
+                self.offset = self._clamped_offset(
+                    self._offset_start + (event.position() - self._drag_start)
+                )
+                self._view.update()
                 return True
             if self._stroke_active:
                 self._extend_stroke(event)
@@ -1859,13 +1939,7 @@ class ZoomPreview(QScrollArea):
             self.set_pan_key_held(self._pan_key_in(event))
             if self.tool == "brush" and not self._pan_key_held:
                 self._hover_erase = self.erase_mode != self._alt_held(event)
-                self._set_hover(
-                    QPointF(
-                        self.canvas.mapFrom(
-                            self.viewport(), event.position().toPoint()
-                        )
-                    )
-                )
+                self._set_hover(event.position())
                 return True
         elif etype == QEvent.Type.MouseButtonRelease:
             if self.dragging and event.button() in (
@@ -1886,7 +1960,7 @@ class ZoomPreview(QScrollArea):
             and event.button() == Qt.MouseButton.LeftButton
             and not self.source_image.isNull()
         ):
-            self._fit_on_double_click(event)
+            self._fit_on_double_click()
             return True
         elif etype == QEvent.Type.Leave:
             self._pointer = None
@@ -1915,7 +1989,7 @@ class ZoomPreview(QScrollArea):
             shape = Qt.CursorShape.OpenHandCursor
         else:
             shape = Qt.CursorShape.CrossCursor
-        self.viewport().setCursor(shape)
+        self._view.setCursor(shape)
 
         show_brush = (
             self.tool == "brush"
@@ -1926,13 +2000,12 @@ class ZoomPreview(QScrollArea):
         if not show_brush:
             self._set_hover(None)
         elif self._hover is None:
-            self._set_hover(QPointF(self.canvas.mapFrom(self.viewport(), self._pointer)))
+            self._set_hover(QPointF(self._pointer))
 
     def _begin_pan(self, event) -> None:
         self.dragging = True
-        self.drag_start = event.position().toPoint()
-        self.h_start = self.horizontalScrollBar().value()
-        self.v_start = self.verticalScrollBar().value()
+        self._drag_start = event.position()
+        self._offset_start = QPointF(self.offset)
         self._update_pointer_feedback()
 
     # ----- strokes -------------------------------------------------------
@@ -1942,24 +2015,24 @@ class ZoomPreview(QScrollArea):
             return
         # Holding Option/Alt flips between adding and erasing for this stroke.
         self._stroke_erase = self.erase_mode != self._alt_held(event)
-        point = self.source_point(event.position().toPoint())
+        point = self.source_point(event.position())
         self._stroke_points = [point]
         self._stroke_active = True
         if self.tool == "brush":
             self._hover_erase = self._stroke_erase
             self._rebuild_stroke_outline()
-            self._set_hover(self._to_canvas(point))
+            self._set_hover(self.view_point(point))
         self._update_segment(point, point)
 
     def _extend_stroke(self, event) -> None:
-        point = self.source_point(event.position().toPoint())
+        point = self.source_point(event.position())
         last = self._stroke_points[-1]
         # Skip tiny moves to keep stroke paths compact: one screen pixel for
         # the lasso, a tenth of the brush width for the brush.
         min_step = 1.0
         if self.tool == "brush":
             min_step = max(1.0, 0.1 * self.brush_diameter * self.zoom)
-            self._set_hover(self._to_canvas(point))
+            self._set_hover(self.view_point(point))
         moved = max(abs(point.x() - last.x()), abs(point.y() - last.y()))
         if moved * self.zoom < min_step:
             return
@@ -1986,7 +2059,7 @@ class ZoomPreview(QScrollArea):
         self._click_dot_committed = committed and kind == "brush" and len(points) == 1
         self._cancel_stroke()
 
-    def _fit_on_double_click(self, event) -> None:
+    def _fit_on_double_click(self) -> None:
         """
         Fit the image to the viewer. A double-click arrives after the press
         and release of its first click, and on some platforms after a second
@@ -1997,13 +2070,6 @@ class ZoomPreview(QScrollArea):
             self.stroke_withdrawn_callback()
         self._click_dot_committed = False
         self.fit_to_viewer()
-        if self.tool == "brush":
-            # Keep the brush cursor under the mouse at the new zoom.
-            self._set_hover(
-                QPointF(
-                    self.canvas.mapFrom(self.viewport(), event.position().toPoint())
-                )
-            )
 
     def _cancel_stroke(self) -> None:
         was_active = self._stroke_active
@@ -2011,7 +2077,7 @@ class ZoomPreview(QScrollArea):
         self._stroke_points = []
         self._stroke_outline = None
         if was_active:
-            self.canvas.update()
+            self._view.update()
 
     def _stroke_blocks_spikes(self) -> bool:
         # Painting blocks spikes in exclude mode; erasing blocks them in
@@ -2042,9 +2108,9 @@ class ZoomPreview(QScrollArea):
         pad = 4.0
         if self.tool == "brush":
             pad += self.brush_diameter * self.zoom / 2.0
-        a = self._to_canvas(start)
-        b = self._to_canvas(end)
-        self.canvas.update(
+        a = self.view_point(start)
+        b = self.view_point(end)
+        self._view.update(
             QRectF(
                 min(a.x(), b.x()) - pad,
                 min(a.y(), b.y()) - pad,
@@ -2061,17 +2127,36 @@ class ZoomPreview(QScrollArea):
 
     def _set_hover(self, point: QPointF | None) -> None:
         if self._hover is not None:
-            self.canvas.update(self._hover_rect(self._hover))
-        self._hover = point
+            self._view.update(self._hover_rect(self._hover))
+        self._hover = None if point is None else QPointF(point)
         if point is not None:
-            self.canvas.update(self._hover_rect(point))
+            self._view.update(self._hover_rect(self._hover))
+
+    def _zoomed_out_size(self) -> tuple[int, int]:
+        return (
+            max(1, int(round(self.source_image.width() * self.zoom))),
+            max(1, int(round(self.source_image.height() * self.zoom))),
+        )
+
+    def _layer_scale(self) -> tuple[float, float]:
+        """
+        Scale from preview pixels to zoomed image coordinates. Below zoom 1
+        it matches the whole-pixel size of the area-averaged image.
+        """
+        if self.zoom >= 1.0:
+            return self.zoom, self.zoom
+        width, height = self._zoomed_out_size()
+        return (
+            width / self.source_image.width(),
+            height / self.source_image.height(),
+        )
 
     def _draw_source(self, painter: QPainter) -> None:
-        """Draw the source image over the canvas, clipped to the paint area."""
+        """Draw the source image, clipped to the paint area."""
         if self.zoom >= 1.0:
             self._draw_layer(painter, self.source_image)
             return
-        size = (self.canvas.width(), self.canvas.height())
+        size = self._zoomed_out_size()
         if self._zoomed_out is None or self._zoomed_out[0] != size:
             self._zoomed_out = (
                 size,
@@ -2086,26 +2171,29 @@ class ZoomPreview(QScrollArea):
 
     def _draw_layer(self, painter: QPainter, image: QImage) -> None:
         """
-        Draw an image stretched over the whole canvas. The painter's clip
-        limits the work to the area being repainted.
+        Draw a layer at the preview resolution over the whole image. The
+        painter's clip limits the work to the area being repainted.
         """
+        scale_x, scale_y = self._layer_scale()
         painter.save()
         painter.setRenderHint(QPainter.RenderHint.SmoothPixmapTransform)
         painter.scale(
-            self.canvas.width() / max(image.width(), 1),
-            self.canvas.height() / max(image.height(), 1),
+            scale_x * self.source_image.width() / max(image.width(), 1),
+            scale_y * self.source_image.height() / max(image.height(), 1),
         )
         painter.drawImage(0, 0, image)
         painter.restore()
 
-    def paint_canvas(self, painter: QPainter, rect: QRect) -> None:
+    def paint_view(self, painter: QPainter, rect: QRect) -> None:
         """
-        Paint the exposed canvas area: image, mask overlay, then any
+        Paint the exposed area: background, image, mask overlay, then any
         in-progress stroke and the brush cursor.
         """
+        painter.fillRect(rect, self.BACKGROUND)
         if self.source_image.isNull():
-            painter.fillRect(rect, QColor(17, 17, 17))
             return
+        painter.save()
+        painter.translate(self.offset)
         self._draw_source(painter)
         if self._overlay is not None:
             self._draw_layer(painter, self._overlay)
@@ -2118,7 +2206,7 @@ class ZoomPreview(QScrollArea):
                 # Show the stroke's final effect: the image without the
                 # overlay, re-tinted where the stroke will block spikes.
                 painter.save()
-                painter.setClipPath(self._stroke_outline)
+                painter.setClipPath(self._stroke_outline, Qt.ClipOperation.IntersectClip)
                 self._draw_source(painter)
                 if self._stroke_blocks_spikes():
                     painter.fillPath(
@@ -2144,6 +2232,7 @@ class ZoomPreview(QScrollArea):
             painter.drawPolyline(
                 QPolygonF([self._to_canvas(point) for point in self._stroke_points])
             )
+        painter.restore()
         if self.tool == "brush" and self._hover is not None:
             radius = self.brush_diameter * self.zoom / 2.0
             painter.setRenderHint(QPainter.RenderHint.Antialiasing)
@@ -2157,29 +2246,6 @@ class ZoomPreview(QScrollArea):
                 )
             )
             painter.drawEllipse(self._hover, radius, radius)
-
-    def resizeEvent(self, event) -> None:
-        super().resizeEvent(event)
-        if self.fit_mode:
-            self._layout_canvas()
-
-    def _layout_canvas(self) -> None:
-        """Size the canvas for the current zoom; painting happens on demand."""
-        if self.source_image.isNull():
-            return
-        if self.fit_mode:
-            available = self.viewport().size()
-            self.zoom = min(
-                available.width() / max(self.source_image.width(), 1),
-                available.height() / max(self.source_image.height(), 1),
-            )
-        self.canvas.resize(
-            max(1, int(round(self.source_image.width() * self.zoom))),
-            max(1, int(round(self.source_image.height() * self.zoom))),
-        )
-        if self._stroke_active and self.tool == "brush":
-            self._rebuild_stroke_outline()
-        self.canvas.update()
 
 
 class SpikeGeneratorWindow(QMainWindow):

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import numpy as np
 import pytest
-from PyQt6.QtCore import QEvent, QPointF, Qt
+from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
@@ -547,14 +547,10 @@ def view_state(driver) -> tuple[float, tuple[float, float]]:
     viewer = driver.viewer
     scale = driver.window.displayed_scale()
     viewport = viewer.viewport()
-    center = viewer.canvas.mapFrom(
-        viewport, QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
+    center = viewer.image_point(
+        QPointF(viewport.width() / 2.0, viewport.height() / 2.0)
     )
-    pixels_per_full = viewer.zoom * scale
-    return pixels_per_full, (
-        center.x() / pixels_per_full,
-        center.y() / pixels_per_full,
-    )
+    return viewer.zoom * scale, (center.x() / scale, center.y() / scale)
 
 
 def wait_for_preview_resolution(driver) -> None:
@@ -572,8 +568,8 @@ def test_changing_preview_resolution_keeps_the_zoomed_view(
 ):
     window, viewer = driver.window, driver.viewer
     driver.zoom_in(2.0)
-    viewer.horizontalScrollBar().setValue(int(viewer.horizontalScrollBar().maximum() * 0.3))
-    viewer.verticalScrollBar().setValue(int(viewer.verticalScrollBar().maximum() * 0.6))
+    # Near the image's corner: the view is kept even at the edges.
+    driver.center_on(0.08, 0.93)
     window.show_original_button.setChecked(show_original)
     driver.process_events()
     magnification, center = view_state(driver)
@@ -585,10 +581,7 @@ def test_changing_preview_resolution_keeps_the_zoomed_view(
     new_magnification, new_center = view_state(driver)
     assert not viewer.fit_mode
     assert new_magnification == pytest.approx(magnification, rel=1e-9)
-    # Scroll positions are whole screen pixels.
-    tolerance = 1.0 / magnification
-    assert abs(new_center[0] - center[0]) <= tolerance
-    assert abs(new_center[1] - center[1]) <= tolerance
+    assert new_center == pytest.approx(center, abs=1e-6)
     assert viewer.brush_diameter == pytest.approx(
         window.brush_size_control.value() * window.preview_scale
     )
@@ -600,18 +593,13 @@ def test_magnification_beyond_the_zoom_limit_is_capped(driver):
     driver.select_combo_data(window.preview_resolution_combo, 0)
     wait_for_preview_resolution(driver)
     driver.zoom_in(viewer.MAX_ZOOM)
-    # Away from the edges, so the lower magnification can keep the center.
-    for bar in (viewer.horizontalScrollBar(), viewer.verticalScrollBar()):
-        bar.setValue(bar.maximum() // 2)
-    driver.process_events()
+    driver.center_on(0.02, 0.97)
     _magnification, center = view_state(driver)
     driver.select_combo_data(window.preview_resolution_combo, 1200)
     wait_for_preview_resolution(driver)
     assert viewer.zoom == viewer.MAX_ZOOM
-    magnification, new_center = view_state(driver)
-    tolerance = 1.0 / magnification
-    assert abs(new_center[0] - center[0]) <= tolerance
-    assert abs(new_center[1] - center[1]) <= tolerance
+    _magnification, new_center = view_state(driver)
+    assert new_center == pytest.approx(center, abs=1e-6)
 
 
 @pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
@@ -677,6 +665,132 @@ def test_a_stroke_in_progress_continues_on_the_new_preview(driver):
         assert abs(stroke_x - x) <= tolerance
         assert abs(stroke_y - y) <= tolerance
     assert stroke.diameter == window.brush_size_control.value()
+
+
+# ----- viewer: wheel zoom -------------------------------------------------------------------
+
+
+def send_wheel(driver, pos: QPointF, steps: float) -> None:
+    from PyQt6.QtCore import QPoint
+    from PyQt6.QtGui import QWheelEvent
+    from PyQt6.QtWidgets import QApplication
+
+    viewport = driver.viewer.viewport()
+    event = QWheelEvent(
+        QPointF(pos),
+        QPointF(viewport.mapToGlobal(QPointF(pos))),
+        QPoint(),
+        QPoint(0, int(round(120 * steps))),
+        Qt.MouseButton.NoButton,
+        Qt.KeyboardModifier.NoModifier,
+        Qt.ScrollPhase.NoScrollPhase,
+        False,
+    )
+    QApplication.sendEvent(viewport, event)
+    driver.process_events()
+
+
+def test_viewer_has_no_scroll_bars(driver):
+    from PyQt6.QtWidgets import QScrollBar
+
+    assert not driver.viewer.findChildren(QScrollBar)
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+@pytest.mark.parametrize(
+    "fraction", [(0.5, 0.5), (0.04, 0.08), (0.97, 0.9)], ids=["middle", "corner", "edge"]
+)
+def test_wheel_zoom_keeps_the_point_under_the_pointer(driver, fraction):
+    viewer = driver.viewer
+    image = viewer.source_image
+    # From the fitted view, where the image is smaller than the view on one
+    # axis, through zooming in and out.
+    assert driver.is_fitted()
+    target = QPointF(fraction[0] * image.width(), fraction[1] * image.height())
+    pointer = viewer.view_point(target)
+    zooms = []
+    for steps in (1, 3, 2, -4, 5, -1.5, -6):
+        send_wheel(driver, pointer, steps)
+        zooms.append(viewer.zoom)
+        under = viewer.image_point(pointer)
+        assert (under.x(), under.y()) == pytest.approx((target.x(), target.y()), abs=1e-6)
+    assert len(set(zooms)) == len(zooms)
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_wheel_zoom_over_the_background_keeps_the_nearest_image_point(driver):
+    viewer = driver.viewer
+    image = viewer.source_image
+    view = viewer.viewport()
+    offset = viewer.offset
+    # The fitted image leaves a band of background on one axis.
+    if offset.y() > 2:
+        pointer = QPointF(view.width() * 0.3, offset.y() / 2.0)
+    else:
+        pointer = QPointF(offset.x() / 2.0, view.height() * 0.3)
+    nearest = viewer.source_point(pointer)
+    nearest_view = viewer.view_point(nearest)
+    assert nearest_view != pointer
+    for steps in (4, 4, 3):
+        send_wheel(driver, pointer, steps)
+        moved = viewer.view_point(nearest)
+        assert (moved.x(), moved.y()) == pytest.approx(
+            (nearest_view.x(), nearest_view.y()), abs=1e-6
+        )
+    # The image still fills part of the view.
+    corner = viewer.view_point(QPointF(image.width(), image.height()))
+    assert viewer.offset.x() < view.width() and corner.x() > 0
+    assert viewer.offset.y() < view.height() and corner.y() > 0
+
+
+def brush_ring_is_drawn_at(driver, center: QPointF) -> bool:
+    """Whether the brush outline's colored ring is drawn around ``center``."""
+    viewer = driver.viewer
+    image = viewer.viewport().grab().toImage()
+    ratio = image.width() / viewer.viewport().width()
+    radius = viewer.brush_diameter * viewer.zoom / 2.0
+    found = 0
+    for angle in np.linspace(0.0, 2.0 * np.pi, 16, endpoint=False):
+        x = center.x() + radius * np.cos(angle)
+        y = center.y() + radius * np.sin(angle)
+        best = 0
+        for dx in (-1, 0, 1):
+            for dy in (-1, 0, 1):
+                px = int(round((x + dx) * ratio))
+                py = int(round((y + dy) * ratio))
+                if 0 <= px < image.width() and 0 <= py < image.height():
+                    color = image.pixelColor(px, py)
+                    best = max(best, color.blue() - color.red())
+        found += best > 60
+    return found >= 12
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_brush_outline_stays_under_the_pointer_while_zooming(driver):
+    viewer = driver.viewer
+    select_tool(driver, "brush")
+    pointer = QPointF(driver.near_center(120, -80))
+    send_mouse(driver, MOVE, pointer.toPoint())
+    assert brush_ring_is_drawn_at(driver, pointer)
+    for steps in (3, 2, -1):
+        send_wheel(driver, pointer, steps)
+        assert viewer._hover == pointer
+        assert brush_ring_is_drawn_at(driver, pointer)
+        assert not brush_ring_is_drawn_at(driver, pointer + QPointF(40, 25))
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_resizing_the_window_keeps_the_middle_of_the_view(driver):
+    window, viewer = driver.window, driver.viewer
+    driver.zoom_in(2.0)
+    driver.center_on(0.3, 0.7)
+    view = viewer.viewport()
+    middle = viewer.image_point(QPointF(view.width() / 2.0, view.height() / 2.0))
+    window.resize(1250, 820)
+    driver.process_events()
+    assert view.width() != 0
+    new_middle = viewer.image_point(QPointF(view.width() / 2.0, view.height() / 2.0))
+    assert (new_middle.x(), new_middle.y()) == pytest.approx((middle.x(), middle.y()), abs=1e-6)
 
 
 # ----- viewer: panning ------------------------------------------------------------------
@@ -754,19 +868,16 @@ def test_drag_pans_without_painting(driver, tool, button, modifier, cursor_after
     viewer = driver.viewer
     select_tool(driver, tool)
     driver.zoom_in(3.0)
-    for bar in (viewer.horizontalScrollBar(), viewer.verticalScrollBar()):
-        bar.setValue(bar.maximum() // 2)
     before = driver.mask_state()
-    start_h = viewer.horizontalScrollBar().value()
-    start_v = viewer.verticalScrollBar().value()
+    start = QPointF(viewer.offset)
     send_mouse(driver, PRESS, driver.near_center(), button, modifier)
     assert cursor_shape(driver) == CLOSED_HAND
     assert viewer._hover is None
     for step in (1, 2, 3):
         send_mouse(driver, MOVE, driver.near_center(-20 * step, -15 * step), modifiers=modifier)
     send_mouse(driver, RELEASE, driver.near_center(-60, -45), button, modifier)
-    assert viewer.horizontalScrollBar().value() == start_h + 60
-    assert viewer.verticalScrollBar().value() == start_v + 45
+    # The image follows the pointer.
+    assert viewer.offset == start + QPointF(-60, -45)
     assert driver.mask_state() == before
     assert cursor_shape(driver) == cursor_after
 
@@ -842,6 +953,25 @@ def test_pan_key_pressed_during_a_stroke_lets_it_finish(driver):
     send_pan_key(driver, window, QEvent.Type.KeyRelease)
     assert cursor_shape(driver) == CROSS
     assert viewer._hover is not None
+
+
+@pytest.mark.parametrize("driver", [LARGE_SCENE], indirect=True)
+def test_panning_stops_when_the_image_edge_reaches_the_middle(driver):
+    viewer = driver.viewer
+    driver.zoom_in(2.0)
+    view = viewer.viewport()
+    start = driver.near_center()
+    send_mouse(driver, PRESS, start, LEFT)
+    for step in range(1, 11):
+        send_mouse(driver, MOVE, start + QPoint(800 * step, 0))
+    send_mouse(driver, RELEASE, start + QPoint(8000, 0), LEFT)
+    # The image's left edge stops at the middle of the view.
+    assert viewer.offset.x() == pytest.approx(view.width() / 2.0)
+    # Dragging back moves it at once.
+    send_mouse(driver, PRESS, start, LEFT)
+    send_mouse(driver, MOVE, start + QPoint(-100, 0))
+    send_mouse(driver, RELEASE, start + QPoint(-100, 0), LEFT)
+    assert viewer.offset.x() == pytest.approx(view.width() / 2.0 - 100)
 
 
 # ----- Space shows the original -----------------------------------------------------------
