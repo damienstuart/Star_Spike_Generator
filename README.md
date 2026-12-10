@@ -31,11 +31,39 @@ live preview, then send the result back to Siril as a single undoable step.
 
 ## Installation
 
+### Download
+
+Download `Star_Spike_Generator.py` from the
+[latest release](https://github.com/damienstuart/Star_Spike_Generator/releases/latest),
+or directly with this link:
+[Star_Spike_Generator.py](https://github.com/damienstuart/Star_Spike_Generator/releases/latest/download/Star_Spike_Generator.py).
+
+From a terminal:
+
+```sh
+curl -LO https://github.com/damienstuart/Star_Spike_Generator/releases/latest/download/Star_Spike_Generator.py
+```
+
+The [releases page](https://github.com/damienstuart/Star_Spike_Generator/releases)
+lists every version and its changes.
+
+To run the development version instead, clone the repository. The `main`
+branch can contain changes that are not yet released.
+
+```sh
+git clone https://github.com/damienstuart/Star_Spike_Generator.git
+```
+
+### Install in Siril
+
 1. Put `Star_Spike_Generator.py` in a folder listed under
-   **Preferences → Scripts** in Siril, or add this repository's folder to that
-   list.
+   **Preferences → Scripts** in Siril, or add the cloned repository's folder to
+   that list.
 2. Refresh the scripts list.
 3. Run **Star_Spike_Generator** from the **Scripts** menu.
+
+To update, replace `Star_Spike_Generator.py` with the file from a newer
+release. Saved settings are stored separately and are kept.
 
 ## Usage
 
