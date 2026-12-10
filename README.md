@@ -2,7 +2,7 @@
 
 A Python script for [Siril](https://siril.org/) that adds diffraction spikes to
 the stars of a stretched, stars-only image. You adjust the spikes against a
-live preview, then push the result back to Siril as a single undoable step.
+live preview, then send the result back to Siril as a single undoable step.
 
 ## Features
 
@@ -14,7 +14,7 @@ live preview, then push the result back to Siril as a single undoable step.
   blob in the center.
 - Stars are detected once on the full-resolution image. Every preview
   resolution selects the same stars, with the same spike brightness, as the
-  pushed result.
+  result sent to Siril.
 - Optional mask painted with a lasso or a resizable brush, in exclude or
   include mode, with erase and undo.
 - Preview with wheel zoom, panning and double-click to fit. Changing the
@@ -46,7 +46,7 @@ live preview, then push the result back to Siril as a single undoable step.
    **Highlight selected stars** to see which ones are selected.
 4. Adjust the spike settings and review the preview. Hold Space to compare
    with the original.
-5. Click **Push result to Siril**. Use Siril's undo to revert it.
+5. Click **Send to Siril**. Use Siril's undo to revert it.
 
 Every control has a tooltip with more detail.
 
@@ -77,7 +77,7 @@ Every control has a tooltip with more detail.
 next time. Until settings are saved, it opens with the defaults above. Saved
 are the star selection, spike, preview resolution, mask mode, brush size and
 mask overlay settings. The mask itself and **Enable mask** are not saved,
-because a painted mask belongs to one image. Closing the window or pushing a
+because a painted mask belongs to one image. Closing the window or sending a
 result does not save anything.
 
 - **Reset to defaults** sets every control to its default.
@@ -143,7 +143,7 @@ python3 -m venv .venv
 - `tests/test_processing.py` covers star selection, spike geometry and
   brightness, masks, and image handling.
 - `tests/test_window.py` operates the window with simulated mouse and keyboard
-  input: settings, mask editing, double-click to fit, Space, and pushing to
+  input: settings, mask editing, double-click to fit, Space, and sending to
   Siril.
 
 Tests marked as expected failures (xfail) document known limitations.

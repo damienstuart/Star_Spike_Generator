@@ -13,7 +13,7 @@ Features:
   * Stars are detected once on the full-resolution image. Every star at least
     the minimum diameter gets full spikes, and smaller stars within the cutoff
     feather fade in. Every preview resolution selects the same stars, with the
-    same spike brightness, as the pushed result.
+    same spike brightness, as the result sent to Siril.
   * Spike length follows each star's size; spike color and brightness follow
     the star's own color and brightness.
   * Optional mask painted with a lasso or a resizable brush (add or erase),
@@ -2252,6 +2252,7 @@ class SpikeGeneratorWindow(QMainWindow):
     """Main window: controls on the left, preview on the right."""
 
     HIGHLIGHT_OPACITY = 0.85
+    SEND_LABEL = "Send to Siril"
 
     def __init__(self, siril: s.SirilInterface):
         super().__init__()
@@ -2356,7 +2357,7 @@ class SpikeGeneratorWindow(QMainWindow):
             "Size of the preview image. Lower resolutions update faster. Stars "
             "are always selected from the full-resolution image, so every "
             "preview resolution shows the same stars and spike brightness as "
-            "the pushed result."
+            "the result sent to Siril."
         )
         self.show_original_button = QPushButton("Show original")
         self.show_original_button.setCheckable(True)
@@ -2376,7 +2377,7 @@ class SpikeGeneratorWindow(QMainWindow):
         self.highlight_checkbox = QCheckBox("Highlight selected stars")
         self.highlight_checkbox.setToolTip(
             "Tint the stars that get spikes green in the preview. A fainter "
-            "tint means weaker spikes. The tint is never pushed to Siril."
+            "tint means weaker spikes. The tint is never sent to Siril."
         )
 
         # Spikes.
@@ -2485,7 +2486,7 @@ class SpikeGeneratorWindow(QMainWindow):
             f"Save the current settings. {APP_TITLE} opens with them next "
             "time. The painted mask and Enable mask are not saved."
         )
-        self.push_button = QPushButton("Push result to Siril")
+        self.push_button = QPushButton(self.SEND_LABEL)
         self.push_button.setMinimumHeight(42)
         self.push_button.setStyleSheet(
             "QPushButton { background-color: #238636; color: white; "
@@ -2500,7 +2501,7 @@ class SpikeGeneratorWindow(QMainWindow):
         self.close_button.setMinimumHeight(42)
         self.close_button.setToolTip(
             f"Close {APP_TITLE}. The image in Siril keeps whatever was last "
-            "pushed."
+            "sent."
         )
 
     def add_form_row(
@@ -3186,19 +3187,16 @@ class SpikeGeneratorWindow(QMainWindow):
                 self.siril.undo_save_state("Star spikes")
                 self.siril.set_image_pixeldata(np.ascontiguousarray(output))
 
-            self.siril.log(f"{APP_TITLE}: spikes pushed to Siril.")
+            self.siril.log(f"{APP_TITLE}: spikes sent to Siril.")
             QMessageBox.information(
-                self,
-                APP_TITLE,
-                "The full-resolution result was pushed to Siril.\n"
-                "Use Save As in Siril to save it as FITS or TIFF.",
+                self, APP_TITLE, "The full-resolution result was sent to Siril."
             )
         except Exception as exc:
             self.siril.log(f"{APP_TITLE} error: {exc}")
-            QMessageBox.critical(self, APP_TITLE, f"Could not push the result:\n\n{exc}")
+            QMessageBox.critical(self, APP_TITLE, f"Could not send the result:\n\n{exc}")
         finally:
             self.push_button.setEnabled(True)
-            self.push_button.setText("Push result to Siril")
+            self.push_button.setText(self.SEND_LABEL)
 
     def on_push_failed(self, message: str) -> None:
         self.siril.log(f"{APP_TITLE} error: {message}")
@@ -3206,7 +3204,7 @@ class SpikeGeneratorWindow(QMainWindow):
             self, APP_TITLE, f"Could not compute the result:\n\n{message}"
         )
         self.push_button.setEnabled(True)
-        self.push_button.setText("Push result to Siril")
+        self.push_button.setText(self.SEND_LABEL)
 
 
 def main() -> int:

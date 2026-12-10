@@ -1088,7 +1088,11 @@ def test_push_returns_masked_pixels_bit_identical(driver):
     changed = np.abs(pushed - scene).max(axis=2) > 1e-6
     assert changed[:, width // 2 + 5 :].sum() > 1000
     assert driver.siril.undo_labels == ["Star spikes"]
-    assert [kind for kind, _text in driver.messages] == ["information"]
+    assert driver.messages == [
+        ("information", "The full-resolution result was sent to Siril.")
+    ]
+    assert window.push_button.text() == "Send to Siril"
+    assert window.push_button.isEnabled()
 
 
 def test_push_does_not_save_the_settings(driver, settings_folder):
