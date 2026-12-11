@@ -3,19 +3,27 @@
 Star Spike Generator for Siril 1.4.x
 ====================================
 
-Adds diffraction spikes to the stars of a stretched, stars-only image, with a
-live preview, and pushes the result straight back to Siril.
+Adds diffraction spikes to the stars of a stretched image, with a live
+preview, and pushes the result straight back to Siril. On plate-solved images
+stars are chosen from Siril's star catalog, so full images with nebulae and
+galaxies get spikes only on stars; stars-only images can instead have their
+stars detected in the image.
 
 Features:
   * 4, 6 or 8 spikes per star, with a separate length for alternating spikes
     in 6- and 8-spike patterns. Spikes are equally bright at every angle and
     meet at the star no brighter than a single spike.
-  * Stars are detected once on the full-resolution image. Every star at least
-    the minimum diameter gets full spikes, and smaller stars within the cutoff
-    feather fade in. Every preview resolution selects the same stars, with the
-    same spike brightness, as the result sent to Siril.
-  * Spike length follows each star's size; spike color and brightness follow
-    the star's own color and brightness.
+  * Catalog brightness: every catalog star at least as bright as the magnitude
+    limit gets full spikes, and slightly fainter stars fade in. Spike length
+    follows catalog brightness. Stars the image can't separate get one set of
+    spikes.
+  * Size in image: stars are detected once on the full-resolution image.
+    Every star at least the minimum diameter gets full spikes, smaller stars
+    within the cutoff feather fade in, and spike length follows star size.
+  * Spike color and brightness follow each star's own color and brightness,
+    measured against its local background. Every preview resolution selects
+    the same stars, with the same spike brightness, as the result sent to
+    Siril.
   * Optional mask painted with a lasso or a resizable brush (add or erase),
     in exclude or include mode, with undo.
   * Preview with wheel zoom, panning and double-click to fit. Changing the
@@ -32,7 +40,9 @@ refresh the scripts list, then run it from the Scripts menu.
 Version:  1.1.0
 Author:   Damien Stuart
 License:  GPL-3.0-or-later
-Requires: Siril >= 1.4.0 with sirilpy (scipy and PyQt6 are installed on first run)
+Requires: Siril >= 1.4.0 with sirilpy (scipy and PyQt6 are installed on first run).
+          Catalog brightness also needs a plate-solved image and Siril's local
+          Gaia catalog.
 
 Credits: based on Aster (Star Cosmetic Enhancement) by Panagiotis Stefos,
 GPL-3.0-or-later. Star detection and measurement, the spike shape and the
@@ -51,10 +61,17 @@ PARTICULAR PURPOSE. See the GNU General Public License (LICENSE) for details.
 
 from __future__ import annotations
 
+import contextlib
+import csv
+import os
+import shutil
 import sys
+import tempfile
 import threading
+import time
 import traceback
 from dataclasses import dataclass
+from typing import NamedTuple
 
 import numpy as np
 import sirilpy as s
@@ -62,6 +79,7 @@ import sirilpy as s
 s.ensure_installed("scipy", "PyQt6")
 
 from scipy import ndimage as ndi
+from scipy.spatial import cKDTree
 from scipy.special import ndtr
 from PyQt6.QtCore import (
     QEvent,
@@ -124,12 +142,23 @@ SPIKE_COUNTS = (4, 6, 8)
 # Spike counts that expose the alternate-length control.
 ALTERNATING_SPIKE_COUNTS = (6, 8)
 MASK_MODES = ("exclude", "include")
+# How stars are chosen: by catalog magnitude on plate-solved images, or by
+# size measured in the image.
+STAR_SOURCES = ("catalog", "image")
+# Ranges of the Magnitude limit and Fade range controls. The catalog is
+# searched down to the faintest magnitude they can select.
+MAGNITUDE_LIMIT_RANGE = (3.0, 13.0)
+MAGNITUDE_FADE_RANGE = (0.0, 2.0)
+CATALOG_DEPTH = MAGNITUDE_LIMIT_RANGE[1] + MAGNITUDE_FADE_RANGE[1]
 BRUSH_SIZE_STEP = 1.25  # factor applied by the [ and ] shortcuts
 
 # Control values on first run and for Reset to defaults. The keys are also
 # the names the last-used settings are saved under. Sizes are in
 # full-resolution pixels; the alternate length is a percentage.
 DEFAULT_SETTINGS = {
+    "star_source": "catalog",
+    "magnitude_limit": 10.0,
+    "magnitude_fade": 0.5,
     "min_diameter": 100.0,
     "feather": 40.0,
     "highlight": False,
@@ -277,18 +306,30 @@ def coordinate_factor(full_size: int, working_size: int) -> float:
 # (center row, center column, normalized peak level, unit color).
 EmitterGeometry = tuple[float, float, float, np.ndarray]
 
+# One star's spike source at the working resolution: (row, column,
+# brightness, color, size, selection weight). Size scales the spike length,
+# from 0 to 1 for the star with the longest spikes.
+Emitter = tuple[float, float, float, np.ndarray, float, float]
 
-class StarCatalog:
+# Selection weights at or below this count as not selected.
+SELECTION_EPSILON = 1e-4
+
+
+def smoothstep(t: np.ndarray) -> np.ndarray:
+    return t * t * (3.0 - 2.0 * t)
+
+
+class DetectedStars:
     """
-    Star detection performed once on the full-resolution image.
+    Stars detected in the image, chosen by size (Size in image).
 
-    Detection depends only on the image, so it is computed a single time and
-    reused at every resolution. Minimum star diameter and Cutoff feather are
-    always measured in full-resolution pixels, which makes every preview
-    resolution select exactly the same stars as the full-resolution push.
+    Detection depends only on the image, so it is computed a single time on
+    the full-resolution image and reused at every resolution. Minimum star
+    diameter and Cutoff feather are always measured in full-resolution
+    pixels, which makes every preview resolution select exactly the same
+    stars as the full-resolution push.
 
-    The catalog is used only from the worker thread, so its caches need no
-    locking.
+    Used only from the worker thread, so its caches need no locking.
     """
 
     def __init__(self, rgb: np.ndarray):
@@ -338,7 +379,7 @@ class StarCatalog:
         low = max(0.0, high - max(float(feather), 0.1))
         high = max(high, low + 1e-6)
         t = np.clip((self.diameters - low) / (high - low), 0.0, 1.0)
-        weights = t * t * (3.0 - 2.0 * t)  # smoothstep
+        weights = smoothstep(t)
         weights[0] = 0.0
         return weights
 
@@ -362,21 +403,32 @@ class StarCatalog:
 
     def emitters(
         self, weights: np.ndarray, shape: tuple[int, int]
-    ) -> list[tuple[float, float, float, np.ndarray, float, float]]:
+    ) -> list[Emitter]:
         """
         One point emitter per selected star, positioned in working-resolution
-        coordinates. Diameters stay in full-resolution pixels; the spike
-        renderer only uses them relative to the largest selected star.
+        coordinates. Spike length follows the star's diameter relative to the
+        largest selected star. The emitter is a point whatever the star's
+        size, so a large star gets brighter spikes, never thicker ones.
         """
-        selected_ids = np.flatnonzero(weights > 1e-4)
+        selected_ids = np.flatnonzero(weights > SELECTION_EPSILON)
         selected_ids = selected_ids[selected_ids != 0]
         row_factor = coordinate_factor(self.shape[0], shape[0])
         col_factor = coordinate_factor(self.shape[1], shape[1])
-        emitters = []
+        measured = []
         for component_id in selected_ids:
             geometry = self._geometry(int(component_id))
-            if geometry is None:
-                continue
+            if geometry is not None:
+                measured.append((int(component_id), geometry))
+        if not measured:
+            return []
+        diameters = np.array(
+            [self.diameters[component_id] for component_id, _geometry in measured],
+            dtype=np.float64,
+        )
+        diameter_ratio = np.clip(diameters / max(float(diameters.max()), 1e-6), 0.0, 1.0)
+        sizes = 0.30 + 0.70 * np.power(diameter_ratio, 0.70)
+        emitters = []
+        for (component_id, geometry), size in zip(measured, sizes):
             cy, cx, peak_level, unit_color = geometry
             weight = float(weights[component_id])
             brightness = peak_level * weight
@@ -386,7 +438,7 @@ class StarCatalog:
                     cx * col_factor,
                     brightness,
                     np.clip(unit_color * brightness, 0.0, 1.0),
-                    float(self.diameters[component_id]),
+                    float(size),
                     weight,
                 )
             )
@@ -469,27 +521,481 @@ class StarCatalog:
         return cy, cx, peak_level, sampled_color / color_peak
 
 
-def detect_star_emitters(
-    catalog: StarCatalog,
-    shape: tuple[int, int],
-    min_diameter: float,
-    feather: float,
-) -> tuple[
-    list[tuple[float, float, float, np.ndarray, float, float]],
-    np.ndarray,
-]:
-    """
-    Return one point emitter per selected star at the working resolution,
-    plus the per-pixel selection weight.
+# ----- catalog stars -----------------------------------------------------------
 
-    Crucially, the emitter is independent of the star-core diameter. A large
-    star therefore produces a brighter line, never a thicker line.
+# Siril's offline star catalog, searched with conesearch.
+CATALOG_NAME = "localgaia"
+CATALOG_FILE = "ssg_catalog_stars.csv"
+CATALOG_FILE_WAIT = 5.0  # seconds to wait for conesearch's results file
+# Catalog positions land within a pixel of the star's core, so its peak is
+# searched for within this radius (full-resolution pixels).
+CATALOG_PEAK_SEARCH = 3.0
+# Background ring around a measured star (full-resolution pixels). The ring
+# grows with the star's core so bright stars are measured outside their halo.
+CATALOG_RING = (8.0, 14.0)
+CATALOG_RING_WIDTH = 6.0
+CATALOG_RING_MAX = 160.0
+# Spike length factor: (star flux / brightest selected star flux) ** exponent,
+# never below the floor.
+CATALOG_SIZE_EXPONENT = 0.2
+CATALOG_SIZE_FLOOR = 0.25
+# Plate-solution check: the brightest catalog stars, how many are needed,
+# the share that must land on a star, and how far above the background noise
+# a star's peak must be.
+FRAME_CHECK_STARS = 20
+FRAME_CHECK_MIN_STARS = 5
+FRAME_CHECK_HIT_SHARE = 0.6
+FRAME_CHECK_SIGNIFICANCE = 5.0
+
+
+class CatalogUnavailable(Exception):
+    """Catalog brightness can't be used for this image; the message says why."""
+
+
+def image_plate_solved(siril, shape: tuple[int, int]) -> bool:
+    """Whether Siril can convert the loaded image's pixels to sky positions."""
+    height, width = shape
+    try:
+        position = siril.pix2radec(width / 2.0, height / 2.0)
+    except Exception:
+        return False
+    return position is not None and bool(np.all(np.isfinite(position)))
+
+
+def read_catalog_csv(path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
-    weights = catalog.selection_weights(min_diameter, feather)
-    return (
-        catalog.emitters(weights, shape),
-        catalog.pixel_selection(weights, shape),
+    Right ascension and declination (degrees) and magnitude of each star in
+    a conesearch CSV file. Rows without usable values are skipped.
+    """
+    with open(path, newline="", encoding="utf-8", errors="replace") as handle:
+        lines = [
+            line
+            for line in handle
+            if line.strip() and not line.lstrip().startswith("#")
+        ]
+    if not lines:
+        raise CatalogUnavailable("Siril's catalog search returned an empty file.")
+    table = csv.reader(lines)
+    header = [name.strip().lower() for name in next(table)]
+    try:
+        columns = [header.index(name) for name in ("ra", "dec", "mag")]
+    except ValueError:
+        raise CatalogUnavailable(
+            "Siril's catalog search returned unexpected columns: "
+            + ", ".join(header)
+            + "."
+        ) from None
+    values = []
+    for row in table:
+        try:
+            star = [float(row[column]) for column in columns]
+        except (IndexError, ValueError):
+            continue
+        if np.all(np.isfinite(star)):
+            values.append(star)
+    stars = np.array(values, dtype=np.float64).reshape(-1, 3)
+    return stars[:, 0], stars[:, 1], stars[:, 2]
+
+
+def wait_for_file(path: str, since: float, timeout: float) -> bool:
+    """
+    Whether ``path`` is written at or after ``since`` and stops growing
+    within ``timeout`` seconds.
+    """
+    deadline = time.monotonic() + timeout
+    last_size = -1
+    while True:
+        with contextlib.suppress(OSError):
+            if os.path.getmtime(path) >= since - 1.0:
+                size = os.path.getsize(path)
+                if size > 0 and size == last_size:
+                    return True
+                last_size = size
+        if time.monotonic() >= deadline:
+            return False
+        time.sleep(0.05)
+
+
+def clear_catalog_markers(siril) -> None:
+    """
+    Remove the markers conesearch draws on Siril's display. conesearch keeps
+    its results in Siril's temporary annotations, which "show -clear"
+    empties.
+    """
+    with contextlib.suppress(Exception):
+        siril.cmd("show", "-clear")
+
+
+def search_catalog(
+    siril, depth: float
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Right ascension, declination and magnitude of the stars in the loaded
+    image's field, down to magnitude ``depth``, from Siril's local Gaia
+    catalog.
+
+    conesearch runs inside a Siril command script, where it writes its
+    results without drawing markers on Siril's display or switching on its
+    annotations. If Siril can't run the script, conesearch runs directly and
+    its markers are cleared; Siril's annotation display then stays on.
+
+    The results file goes to a temporary folder, or to Siril's working
+    directory when the temporary path contains spaces, and is deleted after
+    reading.
+    """
+    temp_dir = tempfile.mkdtemp(prefix="ssg_catalog_")
+    try:
+        results_path = os.path.join(temp_dir, CATALOG_FILE)
+        out = results_path
+        if " " in results_path:
+            out = CATALOG_FILE
+            results_path = os.path.join(siril.get_siril_wd(), CATALOG_FILE)
+        search = ("conesearch", f"{depth:g}", f"-cat={CATALOG_NAME}", f"-out={out}")
+
+        script_path = os.path.join(temp_dir, "catalog_search.ssf")
+        with open(script_path, "w", encoding="utf-8") as handle:
+            handle.write("requires 1.4.0\n" + " ".join(search) + "\n")
+        since = time.time()
+        try:
+            siril.cmd(f"@{script_path}")
+            found = wait_for_file(results_path, since, CATALOG_FILE_WAIT)
+        except Exception:
+            found = False
+
+        if not found:
+            since = time.time()
+            try:
+                siril.cmd(*search)
+            except Exception as exc:
+                raise CatalogUnavailable(
+                    f"Siril's catalog search failed ({exc}). Catalog brightness "
+                    "needs Siril's local Gaia catalog, which Siril's catalog "
+                    "installer script installs."
+                ) from exc
+            clear_catalog_markers(siril)
+            found = wait_for_file(results_path, since, CATALOG_FILE_WAIT)
+        if not found:
+            raise CatalogUnavailable("Siril's catalog search didn't write its results.")
+        try:
+            return read_catalog_csv(results_path)
+        finally:
+            with contextlib.suppress(OSError):
+                os.remove(results_path)
+    finally:
+        shutil.rmtree(temp_dir, ignore_errors=True)
+
+
+def catalog_star_positions(
+    siril, depth: float, shape: tuple[int, int]
+) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    """
+    Pixel positions x and y, as Siril's radec2pix reports them, and
+    magnitudes of the catalog stars down to ``depth`` that fall on the image.
+    """
+    ra, dec, magnitudes = search_catalog(siril, depth)
+    height, width = shape
+    stars = []
+    for index in range(ra.size):
+        try:
+            position = siril.radec2pix(float(ra[index]), float(dec[index]))
+        except Exception as exc:
+            raise CatalogUnavailable(
+                f"Siril couldn't place catalog stars on the image ({exc})."
+            ) from exc
+        if position is None:
+            continue
+        x, y = float(position[0]), float(position[1])
+        if 0.0 <= x <= width and 0.0 <= y <= height:
+            stars.append((x, y, float(magnitudes[index])))
+    if not stars:
+        raise CatalogUnavailable(
+            f"No catalog stars brighter than magnitude {depth:g} fall on the image."
+        )
+    positions = np.array(stars, dtype=np.float64)
+    return positions[:, 0], positions[:, 1], positions[:, 2]
+
+
+class StarMeasurement(NamedTuple):
+    """A catalog star measured in the image against its local background."""
+
+    # Peak above the local background, as a share of the headroom above it.
+    peak_level: float
+    # Star color with its brightest channel at 1.
+    unit_color: np.ndarray
+    # Radius of the area brighter than half the peak, in pixels.
+    core_radius: float
+    # Radius of the area brighter than 15% of the peak, in pixels.
+    extent_radius: float
+    # Peak above the local background, in units of the background noise.
+    significance: float
+    # Whether the peak is the brightest pixel around the star's core, within
+    # 2% of the star's contrast.
+    is_local_maximum: bool
+
+
+def connected_region(mask: np.ndarray, flat_index: int) -> np.ndarray:
+    """The connected part of ``mask`` that contains ``flat_index``."""
+    labels, _count = ndi.label(mask)
+    return labels == labels.flat[flat_index]
+
+
+def measure_catalog_star(
+    rgb: np.ndarray, row: float, column: float
+) -> StarMeasurement:
+    """
+    Measure the star at a catalog position (full-resolution pixels) against
+    the median of a ring around it. The ring starts just outside a small
+    star and moves out with the star's core, so stars on bright nebulosity
+    and stars with large halos are both measured above their surroundings.
+    """
+    height, width, channels = rgb.shape
+    center_row = int(np.clip(round(row), 0, height - 1))
+    center_column = int(np.clip(round(column), 0, width - 1))
+    ring_inner, ring_outer = CATALOG_RING
+    for _attempt in range(4):
+        reach = int(np.ceil(ring_outer)) + 1
+        y0, y1 = max(center_row - reach, 0), min(center_row + reach + 1, height)
+        x0, x1 = max(center_column - reach, 0), min(center_column + reach + 1, width)
+        local_rgb = rgb[y0:y1, x0:x1]
+        local_lum = luminance(local_rgb)
+        distance = np.hypot(
+            np.arange(y0, y1)[:, None] - row, np.arange(x0, x1)[None, :] - column
+        )
+        ring = (distance >= ring_inner) & (distance <= ring_outer)
+        if np.count_nonzero(ring) < 8:
+            # Next to an image corner: use the darkest quarter of the window.
+            ring = local_lum <= np.percentile(local_lum, 25.0)
+        ring_values = local_lum[ring]
+        background = float(np.median(ring_values))
+        noise = max(1.4826 * float(np.median(np.abs(ring_values - background))), 1e-3)
+        peak_index = int(
+            np.argmax(np.where(distance <= CATALOG_PEAK_SEARCH, local_lum, -np.inf))
+        )
+        peak = float(local_lum.flat[peak_index])
+        contrast = peak - background
+        if contrast <= 1e-4:
+            return StarMeasurement(
+                0.0, np.ones(channels, np.float32), 0.0, 0.0, 0.0, False
+            )
+        core = connected_region(local_lum >= background + 0.5 * contrast, peak_index)
+        core_radius = float(np.sqrt(np.count_nonzero(core) / np.pi))
+        needed_inner = max(CATALOG_RING[0], 3.0 * core_radius + 4.0)
+        if needed_inner <= ring_inner + 1.0 or ring_outer >= CATALOG_RING_MAX:
+            break
+        ring_inner = min(needed_inner, CATALOG_RING_MAX - CATALOG_RING_WIDTH)
+        ring_outer = ring_inner + CATALOG_RING_WIDTH
+
+    extent = connected_region(local_lum >= background + 0.15 * contrast, peak_index)
+    extent_radius = float(np.sqrt(np.count_nonzero(extent) / np.pi))
+    # Saturated cores vary by a fraction of a percent, so the peak only needs
+    # to come within 2% of the star's contrast of the brightest pixel nearby.
+    nearby_peak = float(
+        local_lum[distance <= CATALOG_PEAK_SEARCH + 2.0 * core_radius + 2.0].max()
     )
+    is_local_maximum = peak >= nearby_peak - 0.02 * contrast
+
+    # Color from the star's flanks, between 15% and 85% of its peak, where
+    # neither the background nor a saturated core dominates. The local
+    # background color is removed so nebulosity doesn't tint the star.
+    sample = extent & (local_lum <= background + 0.85 * contrast)
+    if np.count_nonzero(sample) < 3:
+        sample = core
+    background_rgb = np.median(local_rgb[ring], axis=0)
+    color = np.average(
+        np.clip(local_rgb[sample] - background_rgb, 0.0, None),
+        axis=0,
+        weights=np.clip(local_lum[sample] - background, 1e-6, None),
+    )
+    color_peak = float(np.max(color))
+    unit_color = (
+        (color / color_peak).astype(np.float32)
+        if color_peak > 1e-6
+        else np.ones(channels, np.float32)
+    )
+    return StarMeasurement(
+        peak_level=float(np.clip(contrast / max(1.0 - background, 1e-6), 0.0, 1.0)),
+        unit_color=unit_color,
+        core_radius=core_radius,
+        extent_radius=extent_radius,
+        significance=contrast / noise,
+        is_local_maximum=is_local_maximum,
+    )
+
+
+def catalog_rows(
+    rgb: np.ndarray, x: np.ndarray, y: np.ndarray, magnitudes: np.ndarray
+) -> np.ndarray:
+    """
+    Image rows of catalog stars from radec2pix's y.
+
+    radec2pix measures y from the top of the image as Siril displays it,
+    with pixel centers at .5, which matches this script's top-down rows for
+    images stored bottom-up, the FITS default. The brightest stars are
+    checked against the image; if only the vertically flipped frame lines
+    up, it is used instead.
+    """
+    height = rgb.shape[0]
+    columns = x - 0.5
+    frames = (y - 0.5, height - y - 0.5)
+    brightest = np.argsort(magnitudes, kind="stable")[:FRAME_CHECK_STARS]
+    if brightest.size < FRAME_CHECK_MIN_STARS:
+        return frames[0]
+    shares = []
+    for rows in frames:
+        hits = 0
+        for index in brightest:
+            measurement = measure_catalog_star(rgb, rows[index], columns[index])
+            hits += (
+                measurement.significance >= FRAME_CHECK_SIGNIFICANCE
+                and measurement.is_local_maximum
+            )
+        shares.append(hits / brightest.size)
+    if shares[0] >= FRAME_CHECK_HIT_SHARE and shares[0] >= shares[1]:
+        return frames[0]
+    if shares[1] >= FRAME_CHECK_HIT_SHARE:
+        return frames[1]
+    raise CatalogUnavailable(
+        "The catalog stars don't line up with the stars in the image. If the "
+        "image was cropped, rotated or resized after plate solving, solve it "
+        "again."
+    )
+
+
+class CatalogStars:
+    """
+    Stars from Siril's star catalog, placed on the image with its plate
+    solution and chosen by magnitude (Catalog brightness).
+
+    Each star is measured once, on the full-resolution image, at its catalog
+    position. A fainter catalog star within a brighter star's core, which
+    the image can't separate from it, is folded into the brighter star: one
+    set of spikes, with their combined brightness.
+
+    Used only from the worker thread.
+    """
+
+    def __init__(
+        self,
+        rgb: np.ndarray,
+        x: np.ndarray,
+        y: np.ndarray,
+        magnitudes: np.ndarray,
+    ):
+        self.rgb = rgb
+        self.shape = rgb.shape[:2]
+        x = np.asarray(x, dtype=np.float64)
+        magnitudes = np.asarray(magnitudes, dtype=np.float64)
+        rows = catalog_rows(rgb, x, np.asarray(y, dtype=np.float64), magnitudes)
+        columns = x - 0.5
+
+        order = np.argsort(magnitudes, kind="stable")
+        rows, columns, magnitudes = rows[order], columns[order], magnitudes[order]
+        flux = np.power(10.0, -0.4 * magnitudes)
+        merged = np.zeros(magnitudes.size, dtype=bool)
+        tree = cKDTree(np.column_stack([rows, columns])) if magnitudes.size else None
+        kept: list[int] = []
+        measurements: list[StarMeasurement] = []
+        total_flux: list[float] = []
+        for index in range(magnitudes.size):
+            if merged[index]:
+                continue
+            measurement = measure_catalog_star(rgb, rows[index], columns[index])
+            star_flux = float(flux[index])
+            merge_radius = measurement.core_radius + CATALOG_PEAK_SEARCH
+            for neighbor in tree.query_ball_point((rows[index], columns[index]), merge_radius):
+                if neighbor > index and not merged[neighbor]:
+                    merged[neighbor] = True
+                    star_flux += float(flux[neighbor])
+            kept.append(index)
+            measurements.append(measurement)
+            total_flux.append(star_flux)
+
+        self.rows = rows[kept]
+        self.columns = columns[kept]
+        self.magnitudes = -2.5 * np.log10(np.array(total_flux, dtype=np.float64))
+        self.peak_levels = np.array([m.peak_level for m in measurements], dtype=np.float64)
+        self.unit_colors = [m.unit_color for m in measurements]
+        self.extent_radii = np.array(
+            [m.extent_radius for m in measurements], dtype=np.float64
+        )
+
+    def selection_weights(
+        self, magnitude_limit: float, magnitude_fade: float
+    ) -> np.ndarray:
+        """
+        Per-star weights from catalog magnitude. Every star at least as bright
+        as ``magnitude_limit`` gets the full effect; stars up to
+        ``magnitude_fade`` magnitudes fainter fade in smoothly.
+        """
+        limit = float(magnitude_limit)
+        fade = max(float(magnitude_fade), 0.0)
+        if fade <= 1e-6:
+            return (self.magnitudes <= limit).astype(np.float64)
+        t = np.clip((limit + fade - self.magnitudes) / fade, 0.0, 1.0)
+        return smoothstep(t)
+
+    def emitters(
+        self, weights: np.ndarray, shape: tuple[int, int]
+    ) -> list[Emitter]:
+        """
+        One point emitter per selected star, positioned in working-resolution
+        coordinates. Spike length follows the star's catalog flux relative to
+        the brightest selected star.
+        """
+        selected = np.flatnonzero(weights > SELECTION_EPSILON)
+        if selected.size == 0:
+            return []
+        row_factor = coordinate_factor(self.shape[0], shape[0])
+        col_factor = coordinate_factor(self.shape[1], shape[1])
+        magnitudes = self.magnitudes[selected]
+        flux_ratio = np.power(10.0, -0.4 * (magnitudes - magnitudes.min()))
+        sizes = np.clip(
+            np.power(flux_ratio, CATALOG_SIZE_EXPONENT), CATALOG_SIZE_FLOOR, 1.0
+        )
+        emitters = []
+        for index, size in zip(selected, sizes):
+            weight = float(weights[index])
+            brightness = float(self.peak_levels[index]) * weight
+            emitters.append(
+                (
+                    float(self.rows[index]) * row_factor,
+                    float(self.columns[index]) * col_factor,
+                    brightness,
+                    np.clip(self.unit_colors[index] * brightness, 0.0, 1.0),
+                    float(size),
+                    weight,
+                )
+            )
+        return emitters
+
+    def pixel_selection(
+        self, weights: np.ndarray, shape: tuple[int, int]
+    ) -> np.ndarray:
+        """
+        Per-pixel selection weight at the requested resolution: a disc over
+        each selected star, out to the star's faint edge.
+        """
+        selection = np.zeros(shape, dtype=np.float32)
+        row_factor = coordinate_factor(self.shape[0], shape[0])
+        col_factor = coordinate_factor(self.shape[1], shape[1])
+        scale = 0.5 * (row_factor + col_factor)
+        for index in np.flatnonzero(weights > SELECTION_EPSILON):
+            center_row = float(self.rows[index]) * row_factor
+            center_column = float(self.columns[index]) * col_factor
+            radius = max(float(self.extent_radii[index]) * scale, 1.5)
+            y0 = max(int(np.floor(center_row - radius)), 0)
+            y1 = min(int(np.ceil(center_row + radius)) + 1, shape[0])
+            x0 = max(int(np.floor(center_column - radius)), 0)
+            x1 = min(int(np.ceil(center_column + radius)) + 1, shape[1])
+            if y0 >= y1 or x0 >= x1:
+                continue
+            disc = (
+                (np.arange(y0, y1)[:, None] - center_row) ** 2
+                + (np.arange(x0, x1)[None, :] - center_column) ** 2
+            ) <= radius * radius
+            region = selection[y0:y1, x0:x1]
+            np.maximum(region, np.where(disc, np.float32(weights[index]), 0.0), out=region)
+        return selection
 
 
 # Samples per arm length in the falloff lookup table.
@@ -820,9 +1326,7 @@ SPIKE_BATCH_PIXELS = 4_000_000
 
 def draw_point_emitter_spikes(
     shape: tuple[int, int, int],
-    emitters: list[
-        tuple[float, float, float, np.ndarray, float, float]
-    ],
+    emitters: list[Emitter],
     length: float,
     width: float,
     angle_degrees: float,
@@ -834,7 +1338,7 @@ def draw_point_emitter_spikes(
     Draw ``spike_count`` lines from each point emitter, evenly spaced around
     the star, starting at ``angle_degrees``. Every second arm (arm indices
     1, 3, 5, …) is drawn at ``alternate_length_ratio`` times the length of
-    the primary arms.
+    the primary arms. Each emitter's size scales its arm lengths.
 
     Each arm is drawn directly at its final width, and overlapping arms
     combine by taking the brighter value. Where the arms meet at the star
@@ -863,15 +1367,15 @@ def draw_point_emitter_spikes(
     # Per-star arm length scale and color.
     center_y = np.array([emitter[0] for emitter in emitters], dtype=np.float64)
     center_x = np.array([emitter[1] for emitter in emitters], dtype=np.float64)
-    diameters = np.array([emitter[4] for emitter in emitters], dtype=np.float64)
+    sizes = np.clip(
+        np.array([emitter[4] for emitter in emitters], dtype=np.float64), 0.0, 1.0
+    )
     selection = np.clip(
         np.array([emitter[5] for emitter in emitters], dtype=np.float64),
         0.0,
         1.0,
     )
-    diameter_ratio = np.clip(diameters / max(float(diameters.max()), 1e-6), 0.0, 1.0)
-    size_factor = 0.30 + 0.70 * np.power(diameter_ratio, 0.70)
-    emitter_scale = size_factor * np.power(selection, 0.35)
+    emitter_scale = sizes * np.power(selection, 0.35)
     if channels == 1:
         colors = np.array([[emitter[2]] for emitter in emitters], dtype=np.float32)
     else:
@@ -1018,9 +1522,8 @@ def draw_point_emitter_spikes(
 
 def render_spikes(
     base_rgb: np.ndarray,
-    catalog: StarCatalog,
-    min_diameter: float,
-    feather: float,
+    stars: DetectedStars | CatalogStars,
+    weights: np.ndarray,
     strength: float,
     length: float,
     width: float,
@@ -1031,18 +1534,18 @@ def render_spikes(
     blocked_mask: np.ndarray | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
-    Screen-blend star spikes onto ``base_rgb``. Returns the result and the
-    per-pixel star selection weight, which the preview uses to highlight
-    selected stars.
+    Screen-blend star spikes onto ``base_rgb`` for the stars that
+    ``weights``, from ``stars.selection_weights``, selects. Returns the result
+    and the per-pixel star selection weight, which the preview uses to
+    highlight selected stars.
 
     ``length`` and ``width`` are in full-resolution pixels; ``render_scale``
     is the number of working-resolution pixels per full-resolution pixel.
     Where ``blocked_mask`` is 1.0 the image is returned unchanged, and stars
     whose center is blocked get no spikes.
     """
-    emitters, selection_weight = detect_star_emitters(
-        catalog, base_rgb.shape[:2], min_diameter, feather
-    )
+    emitters = stars.emitters(weights, base_rgb.shape[:2])
+    selection_weight = stars.pixel_selection(weights, base_rgb.shape[:2])
     if blocked_mask is not None:
         allowed = 1.0 - np.clip(blocked_mask, 0.0, 1.0)
         selection_weight *= allowed
@@ -1187,6 +1690,7 @@ def load_settings(store: QSettings) -> dict:
             continue
         settings[key] = value
     choices = {
+        "star_source": STAR_SOURCES,
         "spike_count": SPIKE_COUNTS,
         "preview_resolution": tuple(side for _label, side in PREVIEW_RESOLUTIONS),
         "mask_mode": MASK_MODES,
@@ -1268,8 +1772,9 @@ class SpikeWorker(QThread):
     computed, so dragging a slider never queues up a backlog. A pending push
     always takes priority over a pending preview.
 
-    The full-resolution star catalog is built on this thread the first time
-    it is needed and reused for every later job.
+    Each star source, catalog stars or stars detected in the image, is built
+    on this thread the first time it is needed and reused for every later
+    job. sirilpy serializes its requests, so the catalog can be loaded here.
     """
 
     preview_done = pyqtSignal(int, object, object)
@@ -1277,29 +1782,65 @@ class SpikeWorker(QThread):
     push_done = pyqtSignal(object)
     push_failed = pyqtSignal(str)
     status_changed = pyqtSignal(str)
+    # Stars selected for a finished preview: job id, count.
+    selection_counted = pyqtSignal(int, int)
+    # Catalog brightness can't be used; the message says why.
+    catalog_unavailable = pyqtSignal(str)
 
-    def __init__(self, full_rgb: np.ndarray, parent=None):
+    def __init__(self, full_rgb: np.ndarray, siril, parent=None):
         super().__init__(parent)
         self._full_rgb = full_rgb
-        self._catalog: StarCatalog | None = None
+        self._siril = siril
+        self._star_sources: dict[str, DetectedStars | CatalogStars] = {}
+        self._catalog_error: str | None = None
         self._condition = threading.Condition()
         self._preview_job: tuple[int, dict] | None = None
         self._push_job: dict | None = None
         self._stopping = False
 
-    def _star_catalog(self) -> StarCatalog:
-        if self._catalog is None:
-            self.status_changed.emit(
-                "Detecting stars on the full-resolution image…"
-            )
-            try:
-                self._catalog = StarCatalog(self._full_rgb)
-            finally:
-                self.status_changed.emit("")
-        return self._catalog
+    def _stars(self, star_source: str) -> DetectedStars | CatalogStars:
+        stars = self._star_sources.get(star_source)
+        if stars is None:
+            if star_source == "catalog":
+                stars = self._load_catalog_stars()
+            else:
+                self.status_changed.emit(
+                    "Detecting stars on the full-resolution image…"
+                )
+                try:
+                    stars = DetectedStars(self._full_rgb)
+                finally:
+                    self.status_changed.emit("")
+            self._star_sources[star_source] = stars
+        return stars
 
-    def _render(self, kwargs: dict) -> tuple[np.ndarray, np.ndarray]:
-        return render_spikes(catalog=self._star_catalog(), **kwargs)
+    def _load_catalog_stars(self) -> CatalogStars:
+        """Catalog stars. A failure is kept, so later jobs fail at once."""
+        if self._catalog_error is not None:
+            raise CatalogUnavailable(self._catalog_error)
+        self.status_changed.emit("Loading stars from the catalog…")
+        try:
+            x, y, magnitudes = catalog_star_positions(
+                self._siril, CATALOG_DEPTH, self._full_rgb.shape[:2]
+            )
+            return CatalogStars(self._full_rgb, x, y, magnitudes)
+        except Exception as exc:
+            self._catalog_error = (
+                str(exc)
+                if isinstance(exc, CatalogUnavailable)
+                else f"Loading the catalog stars failed ({exc})."
+            )
+            raise CatalogUnavailable(self._catalog_error) from exc
+        finally:
+            self.status_changed.emit("")
+
+    def _render(self, job: dict) -> tuple[np.ndarray, np.ndarray, int]:
+        """The result, the selection map and the number of selected stars."""
+        job = dict(job)
+        stars = self._stars(job.pop("star_source"))
+        weights = stars.selection_weights(**job.pop("selection"))
+        result, selection = render_spikes(stars=stars, weights=weights, **job)
+        return result, selection, int(np.count_nonzero(weights > SELECTION_EPSILON))
 
     def submit_preview(self, job_id: int, kwargs: dict) -> None:
         with self._condition:
@@ -1335,7 +1876,10 @@ class SpikeWorker(QThread):
 
             if push_job is not None:
                 try:
-                    result, _selection = self._render(push_job)
+                    result, _selection, _count = self._render(push_job)
+                except CatalogUnavailable as exc:
+                    self.catalog_unavailable.emit(str(exc))
+                    self.push_failed.emit(str(exc))
                 except Exception as exc:
                     self.push_failed.emit(str(exc))
                 else:
@@ -1343,10 +1887,15 @@ class SpikeWorker(QThread):
             else:
                 job_id, kwargs = preview_job
                 try:
-                    result, selection = self._render(kwargs)
+                    result, selection, count = self._render(kwargs)
+                except CatalogUnavailable as exc:
+                    # The window switches to Size in image, which requests a
+                    # new preview.
+                    self.catalog_unavailable.emit(str(exc))
                 except Exception as exc:
                     self.preview_failed.emit(job_id, str(exc))
                 else:
+                    self.selection_counted.emit(job_id, count)
                     self.preview_done.emit(job_id, result, selection)
 
 
@@ -2283,6 +2832,17 @@ class SpikeGeneratorWindow(QMainWindow):
                 "They are clipped for processing, but pixels the spikes do "
                 "not touch are returned unchanged."
             )
+        # Catalog brightness needs a plate solution: None while it can be
+        # used, otherwise the reason it can't.
+        self.catalog_unavailable_reason: str | None = (
+            None
+            if image_plate_solved(self.siril, self.base_full.shape[:2])
+            else "The image isn't plate-solved. Plate-solve it in Siril to "
+            "choose stars by catalog brightness."
+        )
+        # The star source the user chose, which is saved. Size in image is
+        # shown in its place while Catalog brightness can't be used.
+        self.preferred_star_source = DEFAULT_SETTINGS["star_source"]
 
         # The window opens with the saved settings; Save settings replaces
         # them and Reset to saved returns to them.
@@ -2311,8 +2871,10 @@ class SpikeGeneratorWindow(QMainWindow):
         self._create_controls()
         self._create_layout()
 
-        self.worker = SpikeWorker(self.base_full, self)
+        self.worker = SpikeWorker(self.base_full, self.siril, self)
         self.worker.status_changed.connect(self.on_worker_status)
+        self.worker.selection_counted.connect(self.on_selection_counted)
+        self.worker.catalog_unavailable.connect(self.on_catalog_unavailable)
         self.worker.preview_done.connect(self.on_preview_done)
         self.worker.preview_failed.connect(self.on_preview_failed)
         self.worker.push_done.connect(self.on_push_done)
@@ -2329,6 +2891,8 @@ class SpikeGeneratorWindow(QMainWindow):
 
         self._connect_signals()
         self.apply_settings(self.saved_settings)
+        self.update_catalog_availability()
+        self.update_star_source_controls()
         self.update_spike_controls()
         self.update_mask_enabled()
         self.update_brush_size()
@@ -2355,9 +2919,9 @@ class SpikeGeneratorWindow(QMainWindow):
         )
         self.preview_resolution_combo.setToolTip(
             "Size of the preview image. Lower resolutions update faster. Stars "
-            "are always selected from the full-resolution image, so every "
-            "preview resolution shows the same stars and spike brightness as "
-            "the result sent to Siril."
+            "are always selected and measured on the full-resolution image, so "
+            "every preview resolution shows the same stars and spike brightness "
+            "as the result sent to Siril."
         )
         self.show_original_button = QPushButton("Show original")
         self.show_original_button.setCheckable(True)
@@ -2368,11 +2932,28 @@ class SpikeGeneratorWindow(QMainWindow):
 
         # Star selection.
         defaults = DEFAULT_SETTINGS
+        self.star_source_combo = QComboBox()
+        self.star_source_combo.addItem("Catalog brightness", "catalog")
+        self.star_source_combo.addItem("Size in image", "image")
+        self.star_source_note = QLabel()
+        self.star_source_note.setWordWrap(True)
+        self.star_source_note.setStyleSheet("QLabel { color: #d29922; }")
+        self.magnitude_limit_control = NumericControl(
+            *MAGNITUDE_LIMIT_RANGE, 0.1, defaults["magnitude_limit"], 1, " mag"
+        )
+        self.magnitude_fade_control = NumericControl(
+            *MAGNITUDE_FADE_RANGE, 0.1, defaults["magnitude_fade"], 1, " mag"
+        )
         self.min_diameter_control = NumericControl(
             1, 300, 1, defaults["min_diameter"], 0, " px"
         )
         self.feather_control = NumericControl(
             0.5, 40.0, 0.5, defaults["feather"], 1, " px"
+        )
+        self.selection_count_label = QLabel()
+        self.selection_count_label.setToolTip(
+            "Stars the current settings select, including stars fading in. "
+            "Stars in masked areas are counted too."
         )
         self.highlight_checkbox = QCheckBox("Highlight selected stars")
         self.highlight_checkbox.setToolTip(
@@ -2536,13 +3117,40 @@ class SpikeGeneratorWindow(QMainWindow):
         identity.setTextFormat(Qt.TextFormat.RichText)
         identity.setWordWrap(True)
         identity.setStyleSheet("QLabel { padding: 6px 4px 4px 4px; }")
-        input_note = QLabel("Use a stretched (non-linear) stars-only image.")
-        input_note.setWordWrap(True)
-        input_note.setStyleSheet(
+        self.input_note = QLabel()
+        self.input_note.setWordWrap(True)
+        self.input_note.setStyleSheet(
             "QLabel { color: #d29922; font-weight: bold; padding: 0 4px 6px 4px; }"
         )
 
         selection_form = QFormLayout()
+        self.selection_form = selection_form
+        self.add_form_row(
+            selection_form,
+            "Select stars by",
+            self.star_source_combo,
+            "How stars are chosen for spikes.\n"
+            "Catalog brightness: stars from Siril's local Gaia catalog, chosen "
+            "and sized by magnitude. Works on full images with nebulae and "
+            "galaxies. Needs a plate-solved image.\n"
+            "Size in image: stars detected in the image, chosen and sized by "
+            "diameter. Needs a stars-only image.",
+        )
+        selection_form.addRow(self.star_source_note)
+        self.add_form_row(
+            selection_form,
+            "Magnitude limit",
+            self.magnitude_limit_control,
+            "Stars at least this bright (this magnitude or lower) get full "
+            "spikes. Higher values select more, fainter stars.",
+        )
+        self.add_form_row(
+            selection_form,
+            "Fade range",
+            self.magnitude_fade_control,
+            "Stars up to this many magnitudes fainter than the limit get "
+            "spikes that fade in with brightness.",
+        )
         self.add_form_row(
             selection_form,
             "Minimum diameter",
@@ -2557,6 +3165,7 @@ class SpikeGeneratorWindow(QMainWindow):
             "Stars up to this many pixels below the minimum diameter get "
             "spikes that fade in with size.",
         )
+        selection_form.addRow(self.selection_count_label)
         selection_form.addRow(self.highlight_checkbox)
         self.selection_section = CollapsibleSection(
             "Star selection", "Show or hide the star selection controls."
@@ -2580,8 +3189,9 @@ class SpikeGeneratorWindow(QMainWindow):
             spikes_form,
             "Length",
             self.length_control,
-            "Spike length on the largest selected star, in full-resolution "
-            "pixels. Smaller stars get shorter spikes.",
+            "Spike length, in full-resolution pixels, on the brightest selected "
+            "star (Catalog brightness) or the largest (Size in image). Fainter "
+            "or smaller stars get shorter spikes.",
         )
         self.alternate_length_label = self.add_form_row(
             spikes_form,
@@ -2656,7 +3266,7 @@ class SpikeGeneratorWindow(QMainWindow):
 
         left = QVBoxLayout()
         left.addWidget(identity)
-        left.addWidget(input_note)
+        left.addWidget(self.input_note)
         left.addWidget(self.selection_section)
         left.addWidget(self.spikes_section)
         left.addWidget(self.mask_section)
@@ -2738,6 +3348,11 @@ class SpikeGeneratorWindow(QMainWindow):
         self.spike_count_combo.currentIndexChanged.connect(
             self.update_spike_controls
         )
+        self.star_source_combo.currentIndexChanged.connect(
+            self.update_star_source_controls
+        )
+        # Only a choice the user makes changes the saved star source.
+        self.star_source_combo.activated.connect(self.on_star_source_chosen)
 
         self.viewer.stroke_committed_callback = self.on_mask_stroke
         self.viewer.stroke_withdrawn_callback = self.undo_mask_edit
@@ -2777,6 +3392,9 @@ class SpikeGeneratorWindow(QMainWindow):
     def spike_setting_controls(self) -> tuple:
         """Controls whose changes alter the spikes or their highlight."""
         return (
+            self.star_source_combo,
+            self.magnitude_limit_control,
+            self.magnitude_fade_control,
             self.min_diameter_control,
             self.feather_control,
             self.highlight_checkbox,
@@ -2854,12 +3472,91 @@ class SpikeGeneratorWindow(QMainWindow):
         self.alternate_length_control.setEnabled(alternate_enabled)
         self.alternate_length_label.setEnabled(alternate_enabled)
 
+    # ----- star source -----------------------------------------------------------
+
+    INPUT_NOTES = {
+        "catalog": "Use a stretched (non-linear), plate-solved image.",
+        "image": "Use a stretched (non-linear) stars-only image.",
+    }
+
+    def star_source(self) -> str:
+        """The star source in use: "catalog" or "image"."""
+        return str(self.star_source_combo.currentData())
+
+    def update_star_source_controls(self, *_args) -> None:
+        """Show the selection controls of the star source in use."""
+        catalog = self.star_source() == "catalog"
+        for control in (self.magnitude_limit_control, self.magnitude_fade_control):
+            self.selection_form.setRowVisible(control, catalog)
+        for control in (self.min_diameter_control, self.feather_control):
+            self.selection_form.setRowVisible(control, not catalog)
+        self.input_note.setText(self.INPUT_NOTES[self.star_source()])
+
+    def show_star_source(self, star_source: str) -> None:
+        """Show ``star_source``, or Size in image while the catalog can't be used."""
+        if self.catalog_unavailable_reason is not None:
+            star_source = "image"
+        self.star_source_combo.setCurrentIndex(
+            self.star_source_combo.findData(star_source)
+        )
+
+    def update_catalog_availability(self) -> None:
+        """Offer Catalog brightness only while it can be used, saying why not."""
+        reason = self.catalog_unavailable_reason
+        combo = self.star_source_combo
+        catalog_index = combo.findData("catalog")
+        combo.model().item(catalog_index).setEnabled(reason is None)
+        combo.setItemData(
+            catalog_index,
+            reason
+            or "Stars from Siril's local Gaia catalog, chosen and sized by "
+            "magnitude. Needs a plate-solved image.",
+            Qt.ItemDataRole.ToolTipRole,
+        )
+        combo.setItemData(
+            combo.findData("image"),
+            "Stars detected in the image, chosen and sized by diameter. Needs a "
+            "stars-only image.",
+            Qt.ItemDataRole.ToolTipRole,
+        )
+        note = f"Catalog brightness is unavailable. {reason}" if reason else ""
+        self.star_source_note.setText(note)
+        self.star_source_note.setToolTip(note)
+        self.star_source_note.setVisible(reason is not None)
+        self.show_star_source(self.preferred_star_source)
+
+    def on_star_source_chosen(self, _index: int) -> None:
+        self.preferred_star_source = self.star_source()
+
+    def on_catalog_unavailable(self, reason: str) -> None:
+        self.catalog_unavailable_reason = reason
+        self.siril.log(f"{APP_TITLE}: Catalog brightness is unavailable. {reason}")
+        self.update_catalog_availability()
+
+    def on_selection_counted(self, job_id: int, count: int) -> None:
+        if job_id != self._preview_job_id:
+            return
+        self.selection_count_label.setText(
+            f"{count} star{'' if count == 1 else 's'} selected"
+        )
+
     def spike_parameters(self, preview: bool = False) -> dict:
         # All sizes are in full-resolution pixels; render_scale converts
         # spike length and width to the preview resolution.
+        star_source = self.star_source()
+        if star_source == "catalog":
+            selection = {
+                "magnitude_limit": self.magnitude_limit_control.value(),
+                "magnitude_fade": self.magnitude_fade_control.value(),
+            }
+        else:
+            selection = {
+                "min_diameter": max(1.0, self.min_diameter_control.value()),
+                "feather": max(0.1, self.feather_control.value()),
+            }
         return {
-            "min_diameter": max(1.0, self.min_diameter_control.value()),
-            "feather": max(0.1, self.feather_control.value()),
+            "star_source": star_source,
+            "selection": selection,
             "strength": self.strength_control.value(),
             "length": max(2.0, self.length_control.value()),
             "width": max(0.0, self.width_control.value()),
@@ -2879,6 +3576,9 @@ class SpikeGeneratorWindow(QMainWindow):
     def current_settings(self) -> dict:
         """The control values that are saved between sessions."""
         return {
+            "star_source": self.preferred_star_source,
+            "magnitude_limit": self.magnitude_limit_control.value(),
+            "magnitude_fade": self.magnitude_fade_control.value(),
             "min_diameter": self.min_diameter_control.value(),
             "feather": self.feather_control.value(),
             "highlight": self.highlight_checkbox.isChecked(),
@@ -2896,6 +3596,10 @@ class SpikeGeneratorWindow(QMainWindow):
 
     def apply_settings(self, settings: dict) -> None:
         """Set the saved controls; numeric values are clamped to their ranges."""
+        self.preferred_star_source = settings["star_source"]
+        self.show_star_source(settings["star_source"])
+        self.magnitude_limit_control.setValue(settings["magnitude_limit"])
+        self.magnitude_fade_control.setValue(settings["magnitude_fade"])
         self.min_diameter_control.setValue(settings["min_diameter"])
         self.feather_control.setValue(settings["feather"])
         self.highlight_checkbox.setChecked(settings["highlight"])

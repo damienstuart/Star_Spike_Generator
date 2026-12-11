@@ -105,6 +105,9 @@ def test_control_panel_fits_the_expanded_mask_section(driver):
 
 # A value for every saved setting, each different from its default.
 CHANGED_SETTINGS = {
+    "star_source": "image",
+    "magnitude_limit": 8.5,
+    "magnitude_fade": 1.0,
     "min_diameter": 60.0,
     "feather": 12.5,
     "highlight": True,

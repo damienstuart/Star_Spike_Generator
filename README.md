@@ -1,20 +1,31 @@
 # Star Spike Generator
 
 A Python script for [Siril](https://siril.org/) that adds diffraction spikes to
-the stars of a stretched, stars-only image. You adjust the spikes against a
-live preview, then send the result back to Siril as a single undoable step.
+the stars of a stretched image. On a plate-solved image the stars come from
+Siril's star catalog, so a full image with nebulae and galaxies gets spikes
+only on its stars. A stars-only image can instead have its stars detected in
+the image. You adjust the spikes against a live preview, then send the result
+back to Siril as a single undoable step.
 
 ## Features
 
 - 4, 6 or 8 spikes per star. In 6- and 8-spike patterns, alternating spikes
   can have a different length.
-- Spike length follows each star's size. Spike color and brightness follow the
-  star's own color and brightness.
+- Two ways to choose stars:
+  - **Catalog brightness** (plate-solved images): stars from Siril's local Gaia
+    catalog, chosen and sized by magnitude. Nebulae, galaxies and other
+    objects get no spikes, and close pairs the image can't separate get one
+    set of spikes.
+  - **Size in image** (stars-only images): stars detected in the image,
+    chosen and sized by diameter.
+- Spike color and brightness follow each star's own color and brightness,
+  measured against its local background, so stars on bright nebulosity are
+  measured correctly.
 - Spikes are equally bright at any angle and meet at the star without a bright
   blob in the center.
-- Stars are detected once on the full-resolution image. Every preview
-  resolution selects the same stars, with the same spike brightness, as the
-  result sent to Siril.
+- Stars are selected and measured once on the full-resolution image. Every
+  preview resolution selects the same stars, with the same spike brightness,
+  as the result sent to Siril.
 - Optional mask painted with a lasso or a resizable brush, in exclude or
   include mode, with erase and undo.
 - Preview with wheel zoom, panning and double-click to fit. Changing the
@@ -28,6 +39,9 @@ live preview, then send the result back to Siril as a single undoable step.
 - Siril 1.4.0 or later, with Python scripting (sirilpy).
 - scipy and PyQt6. The script installs both into Siril's Python environment
   on first run.
+- For **Catalog brightness**: a plate-solved image and Siril's local Gaia
+  catalog, which Siril's catalog installer script installs. Without them the
+  script selects stars by size.
 
 ## Installation
 
@@ -67,11 +81,15 @@ release. Saved settings are stored separately and are kept.
 
 ## Usage
 
-1. Load a stretched (non-linear) stars-only image in Siril, for example the
-   star layer from StarNet.
-2. Run the script. Detecting the stars takes a few seconds on large images.
-3. Set **Minimum diameter** so that only the stars you want get spikes. Turn on
-   **Highlight selected stars** to see which ones are selected.
+1. Load a stretched (non-linear) image in Siril: a plate-solved image, with or
+   without nebulae and galaxies, or a stars-only image such as the star layer
+   from StarNet.
+2. Run the script. On a plate-solved image it uses **Catalog brightness**;
+   otherwise it detects the stars in the image, which takes a few seconds on
+   large images.
+3. Set **Magnitude limit** (Catalog brightness) or **Minimum diameter** (Size
+   in image) so that only the stars you want get spikes. Turn on **Highlight
+   selected stars** to see which ones are selected.
 4. Adjust the spike settings and review the preview. Hold Space to compare
    with the original.
 5. Click **Send to Siril**. Use Siril's undo to revert it.
@@ -84,9 +102,19 @@ Every control has a tooltip with more detail.
 
 | Control | Range | Default | Effect |
 |---|---|---|---|
-| Minimum diameter | 1–300 px | 100 px | Stars at least this size get full spikes. Measured in full-resolution pixels, out to the faint edge of the star's halo. |
-| Cutoff feather | 0.5–40 px | 40 px | Stars up to this much smaller than the minimum get fainter, shorter spikes. |
+| Select stars by | Catalog brightness, Size in image | Catalog brightness | How stars are chosen. Catalog brightness needs a plate-solved image and Siril's local Gaia catalog; when either is missing, the reason shows below the control and Size in image is used. |
+| Magnitude limit | 3–13 mag | 10 mag | Catalog brightness: stars at least this bright get full spikes. |
+| Fade range | 0–2 mag | 0.5 mag | Catalog brightness: stars up to this much fainter than the limit get fainter, shorter spikes. |
+| Minimum diameter | 1–300 px | 100 px | Size in image: stars at least this size get full spikes. Measured in full-resolution pixels, out to the faint edge of the star's halo. |
+| Cutoff feather | 0.5–40 px | 40 px | Size in image: stars up to this much smaller than the minimum get fainter, shorter spikes. |
 | Highlight selected stars | on/off | off | Tints the stars that get spikes green in the preview. |
+
+The number of selected stars shows below the controls.
+
+With Catalog brightness, each catalog star is placed on the image with Siril's
+plate solution. If the brightest catalog stars don't line up with stars in the
+image, for example after cropping or rotating a solved image, the script says
+so and selects stars by size; solve the image again to use the catalog.
 
 ### Spikes
 
@@ -94,7 +122,7 @@ Every control has a tooltip with more detail.
 |---|---|---|---|
 | Spike count | 4, 6, 8 | 4 | Number of spikes, evenly spaced around each star. |
 | Angle | 0–120° | 0° | Rotation of the pattern, counter-clockwise. |
-| Length | 2–600 px | 400 px | Spike length on the largest selected star, in full-resolution pixels. Smaller stars get shorter spikes. |
+| Length | 2–600 px | 400 px | Spike length on the brightest (Catalog brightness) or largest (Size in image) selected star, in full-resolution pixels. Fainter or smaller stars get shorter spikes. |
 | Alternate length | 10–200% | 60% | Length of every second spike, relative to **Length**. Available for 6 and 8 spikes. |
 | Width | 0–10 px | 3 px | Width of the spike lines in full-resolution pixels. 0 draws crisp one-pixel lines; larger values draw softer, wider lines. |
 | Strength | 0–2 | 0.75 | Spike brightness. Each star's spikes are also scaled by the star's own brightness. |

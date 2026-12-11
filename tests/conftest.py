@@ -7,7 +7,15 @@ import types
 import numpy as np
 import pytest
 
-from support import SMALL_SCENE, FakeSiril, WindowDriver, ssg, starfield
+from support import (
+    SMALL_SCENE,
+    FakeSiril,
+    SolvedFakeSiril,
+    WindowDriver,
+    catalog_starfield,
+    ssg,
+    starfield,
+)
 
 
 @pytest.fixture(scope="session")
@@ -54,18 +62,32 @@ def settings_folder(tmp_path):
 
 
 @pytest.fixture
-def open_window(qapp, messages):
+def open_window(qapp, messages, tmp_path):
     """
     Factory that opens a shown SpikeGeneratorWindow on a synthetic star field
     of the given (rows, columns) size and waits for its first preview. Every
     window still open at the end of the test is closed.
+
+    By default the image isn't plate-solved. Pass ``catalog``, a dict of
+    SolvedFakeSiril options ({} for the defaults), for a plate-solved star
+    field with a local star catalog.
     """
     opened: list[WindowDriver] = []
 
-    def open_(scene_size: tuple[int, int] = SMALL_SCENE) -> WindowDriver:
-        scene = starfield(*scene_size)
-        # Siril hands over bottom-up rows.
-        siril = FakeSiril(np.ascontiguousarray(np.flipud(scene)))
+    def open_(
+        scene_size: tuple[int, int] = SMALL_SCENE, catalog: dict | None = None
+    ) -> WindowDriver:
+        if catalog is None:
+            scene = starfield(*scene_size)
+            # Siril hands over bottom-up rows.
+            siril = FakeSiril(np.ascontiguousarray(np.flipud(scene)))
+        else:
+            scene, stars = catalog_starfield(*scene_size)
+            workdir = tmp_path / f"siril_workdir_{len(opened)}"
+            workdir.mkdir()
+            siril = SolvedFakeSiril(
+                np.ascontiguousarray(np.flipud(scene)), stars, workdir, **catalog
+            )
         window = ssg.SpikeGeneratorWindow(siril)
         window.resize(1400, 950)
         window.show()
