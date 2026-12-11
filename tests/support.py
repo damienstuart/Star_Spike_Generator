@@ -3,8 +3,9 @@ Shared test support.
 
 Loads Star_Spike_Generator.py outside Siril with a stub ``sirilpy`` module
 (the real one exists only inside Siril), and provides synthetic star fields,
-a fake Siril connection, and a driver that operates the window with
-simulated mouse and keyboard input.
+fake Siril connections (with and without a plate solution and star
+catalog), and a driver that operates the window with simulated mouse and
+keyboard input.
 """
 
 from __future__ import annotations
@@ -12,6 +13,7 @@ from __future__ import annotations
 import contextlib
 import functools
 import importlib.util
+import math
 import os
 import sys
 import time
@@ -89,6 +91,69 @@ def starfield(
     return _starfield(height, width, n_stars, seed, channels).copy()
 
 
+@functools.lru_cache(maxsize=None)
+def _catalog_starfield(
+    height: int, width: int, n_stars: int, seed: int
+) -> tuple[np.ndarray, np.ndarray]:
+    rng = np.random.default_rng(seed)
+    yy, xx = np.mgrid[0:height, 0:width].astype(np.float32)
+    image = np.full((height, width, 3), 0.06, dtype=np.float32)
+    image += rng.normal(0.0, 0.008, image.shape).astype(np.float32)
+    # Red nebulosity over the left half, and a galaxy on the right. Neither
+    # is in the catalog.
+    nebula = 0.35 * np.exp(
+        -(((yy - 0.5 * height) / (0.35 * height)) ** 2)
+        - ((xx - 0.3 * width) / (0.25 * width)) ** 2
+    )
+    image += nebula[..., None] * np.array([1.0, 0.35, 0.45], np.float32)
+    galaxy_row, galaxy_column = GALAXY_CENTER[0] * height, GALAXY_CENTER[1] * width
+    galaxy_distance = (yy - galaxy_row) ** 2 + (xx - galaxy_column) ** 2
+    galaxy = 0.6 * np.exp(-galaxy_distance / (2 * 25.0**2)) + 0.5 * np.exp(
+        -galaxy_distance / (2 * 5.0**2)
+    )
+    image += galaxy[..., None] * np.array([1.0, 0.9, 0.75], np.float32)
+
+    # Stars: brighter stars are larger, as in a stretched image. Each row of
+    # ``stars`` is (row, column, magnitude).
+    magnitudes = np.clip(13.5 - rng.exponential(1.6, n_stars), 4.0, 13.5)
+    rows = rng.uniform(3.0, height - 3.0, n_stars)
+    columns = rng.uniform(3.0, width - 3.0, n_stars)
+    keep = (rows - galaxy_row) ** 2 + (columns - galaxy_column) ** 2 > 80.0**2
+    stars = np.column_stack([rows, columns, magnitudes])[keep]
+    for row, column, magnitude in stars:
+        sigma = float(np.clip(0.8 + 0.45 * (13.0 - magnitude), 0.8, 6.0))
+        amplitude = 0.2 + 0.16 * (13.0 - magnitude)
+        tint = rng.uniform(0.7, 1.0, 3).astype(np.float32)
+        radius = int(sigma * 5) + 2
+        y0, y1 = max(int(row) - radius, 0), min(int(row) + radius + 1, height)
+        x0, x1 = max(int(column) - radius, 0), min(int(column) + radius + 1, width)
+        sy, sx = np.mgrid[y0:y1, x0:x1]
+        profile = amplitude * np.exp(
+            -((sy - row) ** 2 + (sx - column) ** 2) / (2 * sigma * sigma)
+        )
+        image[y0:y1, x0:x1] += profile[..., None] * tint
+    image = np.clip(image, 0.0, 1.0).astype(np.float32)
+    image.setflags(write=False)
+    stars.setflags(write=False)
+    return image, stars
+
+
+# Galaxy center in catalog star fields, as fractions of (rows, columns).
+GALAXY_CENTER = (0.7, 0.75)
+
+
+def catalog_starfield(
+    height: int, width: int, n_stars: int = 700, seed: int = 21
+) -> tuple[np.ndarray, np.ndarray]:
+    """
+    A stretched-looking RGB star field with nebulosity and a galaxy, top-down
+    rows, 0..1, and its star catalog: one (row, column, magnitude) per star,
+    at the exact center of the star in the image.
+    """
+    image, stars = _catalog_starfield(height, width, n_stars, seed)
+    return image.copy(), stars.copy()
+
+
 class FakeSiril:
     """The parts of sirilpy.SirilInterface the window uses."""
 
@@ -112,6 +177,110 @@ class FakeSiril:
 
     def set_image_pixeldata(self, data: np.ndarray) -> None:
         self.pushed = np.array(data, copy=True)
+
+
+class SolvedFakeSiril(FakeSiril):
+    """
+    A fake Siril whose image is plate-solved, with a local star catalog.
+
+    ``stars`` holds (row, column, magnitude) in top-down image pixels. The
+    plate solution is a plain linear one; radec2pix reports x and y from the
+    image's top-left corner with pixel centers at .5, as Siril does for an
+    image stored bottom-up. With ``flipped`` it reports y from the bottom
+    instead. Stars just outside the image are added to the catalog.
+
+    conesearch run directly draws markers and switches the annotation
+    display on; run from an "@script.ssf" command script it does neither.
+    "show -clear" removes the markers. Options make command scripts, the
+    local catalog or "show" fail.
+    """
+
+    RA_CENTER, DEC_CENTER = 150.0, 20.0
+    DEGREES_PER_PIXEL = 1.2 / 3600.0
+
+    def __init__(
+        self,
+        data: np.ndarray,
+        stars: np.ndarray,
+        workdir,
+        script_mode: bool = True,
+        catalog_installed: bool = True,
+        flipped: bool = False,
+        show_fails: bool = False,
+    ):
+        super().__init__(data)
+        self.height, self.width = data.shape[:2]
+        outside = np.array(
+            [[-40.0, 100.0, 6.0], [100.0, self.width + 30.0, 7.0]], dtype=np.float64
+        )
+        self.stars = np.vstack([stars, outside])
+        self.workdir = str(workdir)
+        self.script_mode = script_mode
+        self.catalog_installed = catalog_installed
+        self.flipped = flipped
+        self.show_fails = show_fails
+        self.commands: list[tuple[str, ...]] = []
+        self.markers_shown = False
+        self.annotations_on = False
+
+    def get_siril_wd(self) -> str:
+        return self.workdir
+
+    def pix2radec(self, x: float, y: float) -> tuple[float, float]:
+        return (
+            self.RA_CENTER + (x - self.width / 2.0) * self.DEGREES_PER_PIXEL,
+            self.DEC_CENTER - (y - self.height / 2.0) * self.DEGREES_PER_PIXEL,
+        )
+
+    def radec2pix(self, ra: float, dec: float) -> tuple[float, float]:
+        x = (ra - self.RA_CENTER) / self.DEGREES_PER_PIXEL + self.width / 2.0
+        y = (self.DEC_CENTER - dec) / self.DEGREES_PER_PIXEL + self.height / 2.0
+        return x, (self.height - y if self.flipped else y)
+
+    def cmd(self, *args: str) -> None:
+        self.commands.append(args)
+        if args[0].startswith("@"):
+            if not self.script_mode:
+                raise RuntimeError("Command '@' failed")
+            with open(args[0][1:], encoding="utf-8") as handle:
+                lines = [line.split() for line in handle if line.strip()]
+            assert lines[0][0] == "requires"
+            for words in lines[1:]:
+                if words[0] == "conesearch":
+                    # A failing command ends the script; the caller only
+                    # sees that no results file appears.
+                    with contextlib.suppress(RuntimeError):
+                        self._conesearch(words, display=False)
+            return
+        if args[0] == "show":
+            if self.show_fails:
+                raise RuntimeError("Command 'show' failed")
+            if args[1:] == ("-clear",):
+                self.markers_shown = False
+            return
+        if args[0] == "conesearch":
+            self._conesearch(args, display=True)
+
+    def _conesearch(self, args, display: bool) -> None:
+        if not self.catalog_installed:
+            raise RuntimeError("Command 'conesearch' failed: no local catalog")
+        depth = float(args[1])
+        out = next(arg[len("-out="):] for arg in args if arg.startswith("-out="))
+        path = out if os.path.isabs(out) else os.path.join(self.workdir, out)
+        with open(path, "w", encoding="utf-8") as handle:
+            handle.write("ra,dec,pmra,pmdec,mag,teff,source_id\n")
+            for row, column, magnitude in self.stars:
+                if magnitude <= depth:
+                    ra, dec = self.pix2radec(column + 0.5, row + 0.5)
+                    handle.write(f"{ra:.9f},{dec:.9f},1.5,-2.0,{magnitude:.4f},5600,\n")
+        if display:
+            self.markers_shown = True
+            self.annotations_on = True
+
+
+def flux_magnitude(*magnitudes: float) -> float:
+    """Magnitude of the combined light of several stars."""
+    return -2.5 * math.log10(sum(10.0 ** (-0.4 * m) for m in magnitudes))
 
 
 def qimage_rgb(image: QImage) -> np.ndarray:
@@ -188,6 +357,13 @@ class WindowDriver:
 
     def select_combo_data(self, combo, data) -> None:
         combo.setCurrentIndex(combo.findData(data))
+        self.process_events()
+
+    def choose_combo_data(self, combo, data) -> None:
+        """Pick a combo box item as a user does, which also emits activated."""
+        index = combo.findData(data)
+        combo.setCurrentIndex(index)
+        combo.activated.emit(index)
         self.process_events()
 
     def mask_state(self):

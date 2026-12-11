@@ -55,7 +55,7 @@ def arm_extent(canvas: np.ndarray, direction_degrees: float) -> int:
 def field():
     """A full-resolution star field, its catalog and selection weights."""
     image = starfield(1200, 1600, 600, seed=11)
-    catalog = ssg.StarCatalog(image)
+    catalog = ssg.DetectedStars(image)
     weights = catalog.selection_weights(20.0, 10.0)
     return image, catalog, weights
 
@@ -214,10 +214,9 @@ def test_previews_add_the_brightness_of_full_resolution(field, factor, spike_cou
     The brightness spikes add to a reduced preview matches the brightness
     they add at full resolution, averaged down to the preview size.
     """
-    image, catalog, _weights = field
+    image, catalog, weights = field
     settings = dict(
-        min_diameter=20.0,
-        feather=10.0,
+        weights=weights,
         strength=0.5,
         length=300.0,
         width=width,
@@ -268,8 +267,7 @@ def render(image, catalog, blocked_mask=None, render_scale=1.0):
     return ssg.render_spikes(
         image,
         catalog,
-        min_diameter=20.0,
-        feather=10.0,
+        catalog.selection_weights(min_diameter=20.0, feather=10.0),
         strength=0.8,
         length=300.0,
         width=2.0,
@@ -317,7 +315,7 @@ def test_a_fully_blocked_image_is_unchanged(field):
 
 def test_mono_images_get_spikes():
     image = starfield(600, 800, 300, seed=4, channels=1)
-    result, _selection = render(image, ssg.StarCatalog(image))
+    result, _selection = render(image, ssg.DetectedStars(image))
     assert result.shape == image.shape
     assert (result > image).sum() > 1_000
 
