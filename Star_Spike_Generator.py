@@ -72,6 +72,7 @@ import re
 import shutil
 import sys
 import tempfile
+import textwrap
 import threading
 import time
 import traceback
@@ -127,6 +128,7 @@ from PyQt6.QtWidgets import (
     QScrollArea,
     QSlider,
     QToolButton,
+    QToolTip,
     QVBoxLayout,
     QWidget,
 )
@@ -2332,8 +2334,29 @@ class SpikeWorker(QThread):
                     self.preview_done.emit(job_id, result, selection)
 
 
+# Tooltip text wraps at this many characters per line.
+TOOLTIP_WRAP_CHARACTERS = 60
+
+
+def wrap_tooltip(text: str, width: int = TOOLTIP_WRAP_CHARACTERS) -> str:
+    """
+    ``text`` with each line wrapped at ``width`` characters. Line breaks in
+    the text are kept, so lists and separate paragraphs stay as written.
+    """
+    return "\n".join(
+        textwrap.fill(line, width, break_long_words=False, break_on_hyphens=False)
+        if line.strip()
+        else line
+        for line in text.split("\n")
+    )
+
+
 class NumericControl(QWidget):
-    """Slider plus an editable value box with native up/down step buttons."""
+    """
+    Slider plus an editable value box with native up/down step buttons.
+    Double-clicking the slider sets the reset value: the initial value until
+    setResetValue changes it.
+    """
 
     valueChanged = pyqtSignal(float)
 
@@ -2348,9 +2371,9 @@ class NumericControl(QWidget):
     ):
         super().__init__()
         self.scale = 10 ** int(decimals)
-        self.default_value = float(value)
+        self.reset_value = float(value)
+        self._description = ""
         self.slider = QSlider(Qt.Orientation.Horizontal)
-        self.slider.setToolTip("Double-click resets to the default value.")
         self.slider.installEventFilter(self)
         self.spin = QDoubleSpinBox()
         self.spin.setDecimals(decimals)
@@ -2369,6 +2392,7 @@ class NumericControl(QWidget):
         self.slider.valueChanged.connect(self._from_slider)
         self.spin.valueChanged.connect(self._from_spin)
         self.setValue(value)
+        self._update_tooltips()
 
     def setRange(self, minimum: float, maximum: float) -> None:
         self.spin.setRange(minimum, maximum)
@@ -2390,11 +2414,24 @@ class NumericControl(QWidget):
         Show ``text`` on the slider and the value box. The slider's tooltip
         also explains how to reset it.
         """
-        super().setToolTip(text)
-        self.spin.setToolTip(text)
-        default_text = self.spin.textFromValue(self.default_value) + self.spin.suffix()
+        self._description = text
+        self._update_tooltips()
+
+    def setResetValue(self, value: float) -> None:
+        """Set the value a double-click on the slider restores, within range."""
+        self.reset_value = min(max(float(value), self.spin.minimum()), self.spin.maximum())
+        self._update_tooltips()
+
+    def _update_tooltips(self) -> None:
+        # A non-breaking space keeps the value and its unit on one line.
+        reset_text = (
+            self.spin.textFromValue(self.reset_value) + self.spin.suffix()
+        ).replace(" ", "\u00a0")
+        reset_hint = f"Double-click the slider to reset it to the saved value, {reset_text}."
+        super().setToolTip(self._description)
+        self.spin.setToolTip(self._description)
         self.slider.setToolTip(
-            f"{text}\n\nDouble-click the slider to reset it to {default_text}."
+            f"{self._description}\n\n{reset_hint}" if self._description else reset_hint
         )
 
     def setValue(self, value: float) -> None:
@@ -2409,7 +2446,7 @@ class NumericControl(QWidget):
             watched is self.slider
             and event.type() == QEvent.Type.MouseButtonDblClick
         ):
-            self.setValue(self.default_value)
+            self.setValue(self.reset_value)
             return True
         return super().eventFilter(watched, event)
 
@@ -3330,6 +3367,7 @@ class SpikeGeneratorWindow(QMainWindow):
 
         self._connect_signals()
         self.apply_settings(self.saved_settings)
+        self.set_reset_values(self.saved_settings)
         self.update_catalog_availability()
         self.update_star_source_controls()
         self.update_spike_controls()
@@ -3526,16 +3564,8 @@ class SpikeGeneratorWindow(QMainWindow):
             "font-weight: bold; padding: 8px 16px; border-radius: 4px; }"
             "QPushButton:disabled { background-color: #5c6f61; }"
         )
-        self.push_button.setToolTip(
-            "Render the spikes on the full-resolution image and replace the "
-            "image in Siril. Siril's Undo restores the original."
-        )
         self.close_button = QPushButton("Close")
         self.close_button.setMinimumHeight(42)
-        self.close_button.setToolTip(
-            f"Close {APP_TITLE}. The image in Siril keeps whatever was last "
-            "sent."
-        )
 
     def add_form_row(
         self, form: QFormLayout, label_text: str, field, tooltip: str
@@ -3906,8 +3936,25 @@ class SpikeGeneratorWindow(QMainWindow):
         the viewer, wherever keyboard focus is, so its cursor shows the pan
         hand. The key still reaches its target, so shortcuts such as Cmd+Z
         keep working.
+
+        Tooltips of this window's widgets are shown wrapped (see
+        wrap_tooltip).
         """
         etype = event.type()
+        if (
+            etype == QEvent.Type.ToolTip
+            and isinstance(watched, QWidget)
+            and watched.toolTip()
+            and watched.window() is self
+        ):
+            QToolTip.showText(
+                event.globalPos(),
+                wrap_tooltip(watched.toolTip()),
+                watched,
+                QRect(),
+                watched.toolTipDuration(),
+            )
+            return True
         if (
             etype in (QEvent.Type.KeyPress, QEvent.Type.KeyRelease)
             and event.key() == Qt.Key.Key_Space
@@ -4186,10 +4233,33 @@ class SpikeGeneratorWindow(QMainWindow):
         self.brush_size_control.setValue(settings["brush_size"])
         self.show_mask_checkbox.setChecked(settings["show_mask_overlay"])
 
+    def numeric_setting_controls(self) -> dict[str, NumericControl]:
+        """The slider controls of the saved settings, by setting name."""
+        return {
+            "magnitude_limit": self.magnitude_limit_control,
+            "magnitude_fade": self.magnitude_fade_control,
+            "min_diameter": self.min_diameter_control,
+            "feather": self.feather_control,
+            "angle": self.angle_control,
+            "length": self.length_control,
+            "alternate_length": self.alternate_length_control,
+            "width": self.width_control,
+            "strength": self.strength_control,
+            "fringes": self.fringes_control,
+            "fringe_spacing": self.fringe_spacing_control,
+            "brush_size": self.brush_size_control,
+        }
+
+    def set_reset_values(self, settings: dict) -> None:
+        """Make double-clicking each slider restore its value in ``settings``."""
+        for key, control in self.numeric_setting_controls().items():
+            control.setResetValue(settings[key])
+
     def save_current_settings(self) -> None:
         settings = self.current_settings()
         if save_settings(self.settings_store, settings):
             self.saved_settings = settings
+            self.set_reset_values(settings)
             self.statusBar().showMessage("Settings saved.", 4000)
         else:
             message = (
