@@ -176,7 +176,8 @@ result does not save anything.
 - **Reset to saved** returns every control to the saved settings.
 
 Both turn the mask off but keep the painted mask. Double-click a slider to
-reset it to its default.
+return it to its saved value, or to its default if no settings have been
+saved.
 
 The settings are stored in `~/.config/StarSpikeGenerator/settings.ini` on macOS
 and Linux, and in `%APPDATA%\StarSpikeGenerator\settings.ini` on Windows.

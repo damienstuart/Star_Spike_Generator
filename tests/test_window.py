@@ -5,12 +5,16 @@ from __future__ import annotations
 import numpy as np
 import pytest
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt
+from PyQt6.QtGui import QHelpEvent, QMouseEvent
 from PyQt6.QtWidgets import (
     QAbstractButton,
     QAbstractSpinBox,
+    QApplication,
     QComboBox,
     QFormLayout,
     QSlider,
+    QToolTip,
+    QWidget,
 )
 
 from support import LARGE_SCENE, SMALL_SCENE, line, qimage_rgb, ssg
@@ -108,13 +112,69 @@ def test_spike_parameters_carry_the_pattern_and_fringes(driver):
 
 
 def test_every_control_has_a_tooltip(driver):
-    controls = driver.window.findChildren((QAbstractButton, QComboBox, QAbstractSpinBox, QSlider))
+    window = driver.window
+    # Close and Send to Siril explain themselves.
+    plain_buttons = (window.close_button, window.push_button)
+    controls = window.findChildren((QAbstractButton, QComboBox, QAbstractSpinBox, QSlider))
     missing = [
         f"{type(control).__name__} {getattr(control, 'text', lambda: '')()!r}"
         for control in controls
-        if not control.toolTip().strip()
+        if control not in plain_buttons and not control.toolTip().strip()
     ]
     assert not missing
+    assert all(not button.toolTip() for button in plain_buttons)
+
+
+def test_wrap_tooltip_keeps_line_breaks():
+    text = (
+        "First paragraph, long enough that it has to wrap onto a second line "
+        "at sixty characters.\n\nList:\n- one\n- two"
+    )
+    wrapped = ssg.wrap_tooltip(text)
+    lines = wrapped.split("\n")
+    assert all(len(line) <= ssg.TOOLTIP_WRAP_CHARACTERS for line in lines)
+    assert lines[-4:] == ["", "List:", "- one", "- two"]
+    assert " ".join(wrapped.split()) == " ".join(text.split())
+
+
+def test_every_tooltip_wraps_within_the_line_length(driver):
+    long_lines = []
+    for widget in driver.window.findChildren(QWidget):
+        for tooltip_line in ssg.wrap_tooltip(widget.toolTip()).split("\n"):
+            if len(tooltip_line) > ssg.TOOLTIP_WRAP_CHARACTERS:
+                long_lines.append(tooltip_line)
+    assert not long_lines
+
+
+def show_tooltip(driver, widget) -> str:
+    """Hover ``widget`` and return the text of the tooltip shown."""
+    # Qt keeps a hidden tooltip on screen briefly; wait for the last one.
+    QToolTip.hideText()
+    assert driver.wait_until(lambda: not QToolTip.isVisible())
+    position = QPoint(widget.width() // 2, widget.height() // 2)
+    event = QHelpEvent(QEvent.Type.ToolTip, position, widget.mapToGlobal(position))
+    QApplication.sendEvent(widget, event)
+    driver.process_events()
+    return QToolTip.text() if QToolTip.isVisible() else ""
+
+
+def test_tooltips_are_shown_wrapped(driver):
+    window = driver.window
+    for widget in (
+        window.length_control.slider,
+        window.fringes_control.spin,
+        window.spike_pattern_combo,
+        window.copy_solution_button,
+    ):
+        assert show_tooltip(driver, widget) == ssg.wrap_tooltip(widget.toolTip())
+    assert show_tooltip(driver, window.push_button) == ""
+
+
+def test_slider_reset_values_stay_with_their_units():
+    control = ssg.NumericControl(0.0, 600.0, 1.0, 400.0, 0, " px")
+    control.setToolTip("Spike length " + "in full-resolution pixels " * 3)
+    wrapped = ssg.wrap_tooltip(control.slider.toolTip())
+    assert "400\u00a0px." in wrapped
 
 
 def test_every_row_label_has_a_tooltip(driver):
@@ -130,7 +190,30 @@ def test_every_row_label_has_a_tooltip(driver):
 
 def test_slider_tooltips_explain_double_click_reset(driver):
     tooltip = driver.window.min_diameter_control.slider.toolTip()
-    assert "Double-click the slider to reset it to 100 px" in tooltip
+    assert "Double-click the slider to reset it to the saved value, 100\u00a0px." in tooltip
+    assert tooltip.startswith(driver.window.min_diameter_control.toolTip())
+
+
+def double_click_slider(driver, control) -> None:
+    slider = control.slider
+    position = QPointF(slider.width() / 2.0, slider.height() / 2.0)
+    event = QMouseEvent(
+        QEvent.Type.MouseButtonDblClick,
+        position,
+        slider.mapToGlobal(position),
+        Qt.MouseButton.LeftButton,
+        Qt.MouseButton.LeftButton,
+        Qt.KeyboardModifier.NoModifier,
+    )
+    QApplication.sendEvent(slider, event)
+    driver.process_events()
+
+
+def test_double_click_resets_a_slider_to_its_default_before_any_save(driver):
+    window = driver.window
+    window.length_control.setValue(250.0)
+    double_click_slider(driver, window.length_control)
+    assert window.length_control.value() == ssg.DEFAULT_SETTINGS["length"]
 
 
 def test_control_panel_fits_the_expanded_mask_section(driver):
@@ -220,6 +303,68 @@ def test_saved_settings_open_in_the_next_window(open_window, monkeypatch):
     assert not window.mask_enabled_checkbox.isChecked()
     assert not window.mask_section.is_expanded()
     assert window.viewer.tool == "pan"
+
+
+def test_double_click_resets_a_slider_to_its_saved_value(open_window):
+    first = open_window()
+    first.window.apply_settings(CHANGED_SETTINGS)
+    first.window.save_settings_button.click()
+    first.process_events()
+    first.window.close()
+
+    driver = open_window()
+    window = driver.window
+    controls = window.numeric_setting_controls()
+    for key, control in controls.items():
+        saved = CHANGED_SETTINGS[key]
+        moved = control.spin.maximum() if saved == control.spin.minimum() else control.spin.minimum()
+        control.setValue(moved)
+        double_click_slider(driver, control)
+        assert control.value() == saved, key
+    assert "saved value, 250\u00a0px." in window.length_control.slider.toolTip()
+
+
+def test_saving_changes_what_a_double_click_restores(driver):
+    window = driver.window
+    window.length_control.setValue(320.0)
+    window.save_settings_button.click()
+    driver.process_events()
+    assert "saved value, 320\u00a0px." in window.length_control.slider.toolTip()
+    window.length_control.setValue(500.0)
+    double_click_slider(driver, window.length_control)
+    assert window.length_control.value() == 320.0
+    # Reset to defaults changes the controls, not the saved values.
+    window.reset_button.click()
+    driver.process_events()
+    window.length_control.setValue(500.0)
+    double_click_slider(driver, window.length_control)
+    assert window.length_control.value() == 320.0
+
+
+def test_saved_values_outside_a_slider_range_reset_to_its_limit(settings_folder, open_window):
+    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text("[General]\nlength=5000\n")
+    driver = open_window()
+    window = driver.window
+    window.length_control.setValue(100.0)
+    double_click_slider(driver, window.length_control)
+    assert window.length_control.value() == 600.0
+    assert "saved value, 600\u00a0px." in window.length_control.slider.toolTip()
+
+
+def test_every_saved_slider_setting_has_a_reset_value(driver):
+    window = driver.window
+    sliders = {
+        key
+        for key, default in ssg.DEFAULT_SETTINGS.items()
+        if isinstance(default, float)
+    }
+    assert set(window.numeric_setting_controls()) == sliders
+    assert all(
+        isinstance(control, ssg.NumericControl)
+        for control in window.numeric_setting_controls().values()
+    )
 
 
 def test_closing_without_saving_saves_nothing(open_window, settings_folder):
