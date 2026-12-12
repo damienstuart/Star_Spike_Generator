@@ -9,8 +9,12 @@ back to Siril as a single undoable step.
 
 ## Features
 
-- 4, 6 or 8 spikes per star. In 6- and 8-spike patterns, alternating spikes
-  can have a different length.
+- Spike patterns: 4, 6 or 8 spikes, or the patterns of the James Webb (JWST)
+  and Nancy Grace Roman space telescopes; the 4-spike cross is Hubble's.
+  Secondary spikes (every second spike of the 6- and 8-spike patterns, JWST's
+  short pair) can have a different length.
+- Optional diffraction fringes: beads along each spike that separate into color
+  bands away from the star, as in space-telescope images.
 - Two ways to choose stars:
   - **Catalog brightness** (plate-solved images): stars from Siril's local Gaia
     catalog, chosen and sized by magnitude. Nebulae, galaxies and other
@@ -132,12 +136,32 @@ so and selects stars by size; solve the image again to use the catalog.
 
 | Control | Range | Default | Effect |
 |---|---|---|---|
-| Spike count | 4, 6, 8 | 4 | Number of spikes, evenly spaced around each star. |
-| Angle | 0–120° | 0° | Rotation of the pattern, counter-clockwise. |
+| Pattern | see below | 4 spikes (Hubble) | Spike pattern around each star. |
+| Angle | 0–180° | 0° | Rotation of the pattern, counter-clockwise. |
 | Length | 2–600 px | 400 px | Spike length on the brightest (Catalog brightness) or largest (Size in image) selected star, in full-resolution pixels. Fainter or smaller stars get shorter spikes. |
-| Alternate length | 10–200% | 60% | Length of every second spike, relative to **Length**. Available for 6 and 8 spikes. |
+| Secondary length | 10–200% | 60% | Length of the secondary spikes, relative to **Length**: every second spike of the 6- and 8-spike patterns, and JWST's short pair. |
 | Width | 0–10 px | 3 px | Width of the spike lines in full-resolution pixels. 0 draws crisp one-pixel lines; larger values draw softer, wider lines. |
 | Strength | 0–2 | 0.75 | Spike brightness. Each star's spikes are also scaled by the star's own brightness. |
+| Fringes | 0–100% | 0% | Depth of the diffraction fringes. 0 draws smooth spikes. |
+| Fringe spacing | 2–100 px | 40 px | Distance between fringe beads in green light, in full-resolution pixels. Available when **Fringes** is above 0. |
+
+Patterns, at Angle 0:
+
+| Pattern | Spikes |
+|---|---|
+| 4 spikes (Hubble) | A cross: horizontal and vertical. Hubble's four-vane secondary-mirror support, or a Newtonian's spider, gives this pattern. |
+| 6 spikes | Every 60°, starting horizontal; every second spike at Secondary length. |
+| 8 spikes | Every 45°, starting horizontal; every second spike at Secondary length. |
+| JWST (6 + 2) | Six main spikes 60° apart with a vertical pair, from the edges of the hexagonal mirror segments, and a short horizontal pair at Secondary length, from the vertical strut. |
+| Roman (12) | Twelve spikes in pairs 25° apart, the pairs centered every 60° starting horizontal; each of the six secondary-mirror struts gives one pair. |
+
+**Fringes** imitate how diffraction depends on wavelength. Each spike is
+beaded, and each color channel's beads are spaced, and its spikes lengthened,
+in proportion to its wavelength, so the beads separate into color bands away
+from the star and spike tips turn red. Every channel keeps the same total
+light, so spikes stay neutral overall. Mono images get the beads only. Wider
+spikes blur the beads, and beads finer than a preview pixel average out in
+reduced previews.
 
 ### Saved settings
 

@@ -13,25 +13,29 @@ CENTER = 200.0
 LEVEL = 0.3
 
 
+# Patterns of SPIKE_PATTERNS, and a single arm.
+PATTERNS = [key for key, _label in ssg.SPIKE_PATTERNS]
+ONE_ARM = ssg.SpikeArms(np.array([0.0]), np.array([1.0]))
+
+
 def single_star_spikes(
-    spike_count: int = 4,
+    pattern: str | ssg.SpikeArms = "4",
     angle: float = 0.0,
     width: float = 2.0,
     length: float = 150.0,
-    alternate_length_ratio: float = 1.0,
+    secondary_length_ratio: float = 1.0,
     position: tuple[float, float] = (CENTER, CENTER),
 ) -> np.ndarray:
     """Green channel of the spike layer for one fully selected star."""
     row, column = position
     emitter = (row, column, LEVEL, np.full(3, LEVEL, np.float32), 50.0, 1.0)
+    arms = (
+        pattern
+        if isinstance(pattern, ssg.SpikeArms)
+        else ssg.spike_pattern_arms(pattern, secondary_length_ratio)
+    )
     canvas = ssg.draw_point_emitter_spikes(
-        (CANVAS, CANVAS, 3),
-        [emitter],
-        length,
-        width,
-        angle,
-        spike_count=spike_count,
-        alternate_length_ratio=alternate_length_ratio,
+        (CANVAS, CANVAS, 3), [emitter], length, width, angle, arms=arms
     )
     return canvas[..., 1]
 
@@ -66,7 +70,7 @@ def field():
 @pytest.mark.parametrize("angle", [0.0, 30.0])
 @pytest.mark.parametrize("spike_count", [4, 6, 8])
 def test_arms_are_evenly_spaced_from_the_spike_angle(spike_count, angle):
-    canvas = single_star_spikes(spike_count, angle)
+    canvas = single_star_spikes(str(spike_count), angle)
     spacing = 360.0 / spike_count
     for arm in range(spike_count):
         assert sample(canvas, angle + arm * spacing, 80) > 0.02
@@ -74,15 +78,15 @@ def test_arms_are_evenly_spaced_from_the_spike_angle(spike_count, angle):
 
 
 def test_angles_turn_counter_clockwise():
-    canvas = single_star_spikes(spike_count=1, angle=90.0)
+    canvas = single_star_spikes(ONE_ARM, angle=90.0)
     above = canvas[int(CENTER) - 50, int(CENTER)]
     below = canvas[int(CENTER) + 50, int(CENTER)]
     assert above > 0.02 and below == 0.0
 
 
 @pytest.mark.parametrize("width", [0.0, 2.0])
-def test_alternating_arms_use_the_alternate_length(width):
-    canvas = single_star_spikes(8, 0.0, width, length=160.0, alternate_length_ratio=0.5)
+def test_alternating_arms_use_the_secondary_length(width):
+    canvas = single_star_spikes("8", 0.0, width, length=160.0, secondary_length_ratio=0.5)
     primary = [arm_extent(canvas, arm * 45.0) for arm in range(0, 8, 2)]
     alternate = [arm_extent(canvas, arm * 45.0) for arm in range(1, 8, 2)]
     assert all(155 <= extent <= 160 for extent in primary), primary
@@ -90,14 +94,16 @@ def test_alternating_arms_use_the_alternate_length(width):
 
 
 @pytest.mark.parametrize("width", [0.0, 2.0, 5.0])
-@pytest.mark.parametrize("spike_count", [4, 6, 8])
-def test_arms_meet_no_brighter_than_a_single_arm(spike_count, width):
-    spacing = 360.0 / spike_count
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_arms_meet_no_brighter_than_a_single_arm(pattern, width):
+    arms = ssg.spike_pattern_arms(pattern, 0.6)
     brightest_arm = max(
-        single_star_spikes(1, 13.0 + arm * spacing, width).max()
-        for arm in range(spike_count)
+        single_star_spikes(
+            ssg.SpikeArms(np.array([direction]), np.array([ratio])), 13.0, width
+        ).max()
+        for direction, ratio in zip(arms.directions, arms.length_ratios)
     )
-    all_arms = single_star_spikes(spike_count, 13.0, width).max()
+    all_arms = single_star_spikes(arms, 13.0, width).max()
     assert all_arms <= brightest_arm * (1 + 1e-6)
 
 
@@ -113,10 +119,10 @@ SUBPIXEL_POSITIONS = [
 
 
 @pytest.mark.parametrize("width", [0.0, 0.5, 2.0, 5.0])
-@pytest.mark.parametrize("spike_count", [4, 6, 8])
-def test_spike_light_does_not_depend_on_angle_or_position(spike_count, width):
+@pytest.mark.parametrize("pattern", PATTERNS)
+def test_spike_light_does_not_depend_on_angle_or_position(pattern, width):
     totals = [
-        single_star_spikes(spike_count, angle, width, position=position).sum()
+        single_star_spikes(pattern, angle, width, position=position).sum()
         for angle in (0.0, 5.0, 10.0, 22.5, 30.0, 37.0, 45.0, 60.0, 77.0)
         for position in SUBPIXEL_POSITIONS
     ]
@@ -168,10 +174,10 @@ def test_every_preview_resolution_selects_the_same_stars(field, preview_side):
 
 
 @pytest.mark.parametrize("width", [0.0, 2.0, 5.0])
-@pytest.mark.parametrize("spike_count", [4, 8])
+@pytest.mark.parametrize("pattern", ["4", "8", "jwst", "roman"])
 @pytest.mark.parametrize("preview_side", [800, 400])
 def test_preview_spikes_carry_the_light_of_full_resolution(
-    field, preview_side, spike_count, width
+    field, preview_side, pattern, width
 ):
     """
     A reduced preview's spike layer carries the light of the full-resolution
@@ -183,7 +189,7 @@ def test_preview_spikes_carry_the_light_of_full_resolution(
     image, catalog, weights = field
     preview = ssg.resize_preview(image, preview_side)
     scale = preview.shape[1] / image.shape[1]
-    settings = dict(spike_count=spike_count, alternate_length_ratio=0.7)
+    settings = dict(arms=ssg.spike_pattern_arms(pattern, 0.7))
     full_light = ssg.draw_point_emitter_spikes(
         image.shape, catalog.emitters(weights, image.shape[:2]), 300.0, width, 17.0, **settings
     ).sum()
@@ -207,9 +213,9 @@ def block_average(image: np.ndarray, factor: int) -> np.ndarray:
 
 
 @pytest.mark.parametrize("width", [0.0, 2.0, 5.0])
-@pytest.mark.parametrize("spike_count", [4, 8])
+@pytest.mark.parametrize("pattern", ["4", "8", "jwst", "roman"])
 @pytest.mark.parametrize("factor", [2, 4])
-def test_previews_add_the_brightness_of_full_resolution(field, factor, spike_count, width):
+def test_previews_add_the_brightness_of_full_resolution(field, factor, pattern, width):
     """
     The brightness spikes add to a reduced preview matches the brightness
     they add at full resolution, averaged down to the preview size.
@@ -221,8 +227,8 @@ def test_previews_add_the_brightness_of_full_resolution(field, factor, spike_cou
         length=300.0,
         width=width,
         angle=17.0,
-        spike_count=spike_count,
-        alternate_length_ratio=0.7,
+        pattern=pattern,
+        secondary_length_ratio=0.7,
     )
     full_result, _selection = ssg.render_spikes(image, catalog, **settings)
     preview = ssg.resize_preview(image, image.shape[1] // factor)
@@ -272,7 +278,7 @@ def render(image, catalog, blocked_mask=None, render_scale=1.0):
         length=300.0,
         width=2.0,
         angle=0.0,
-        spike_count=4,
+        pattern="4",
         render_scale=render_scale,
         blocked_mask=blocked_mask,
     )
@@ -290,7 +296,7 @@ def test_pixels_without_spikes_are_unchanged(field):
     image, catalog, weights = field
     result, _selection = render(image, catalog)
     spikes = ssg.draw_point_emitter_spikes(
-        image.shape, catalog.emitters(weights, image.shape[:2]), 300.0, 2.0, 0.0, spike_count=4
+        image.shape, catalog.emitters(weights, image.shape[:2]), 300.0, 2.0, 0.0
     )
     untouched = spikes.max(axis=2) == 0.0
     assert untouched.mean() > 0.25
