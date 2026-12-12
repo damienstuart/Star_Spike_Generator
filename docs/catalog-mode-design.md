@@ -89,9 +89,13 @@ IC 1396 image (7192 × 4345 px):
    Cutoff feather work in Size in image.
 6. **Size spikes by catalog brightness.** Spike length scales with the star's
    flux relative to the brightest selected star:
-   `size = max(0.25, (F / F_brightest) ** 0.2)`, where
-   `F = 10 ** (-0.4 * mag)`. **Length** is the length for the brightest star.
-   The exponent and floor are starting values to tune on real images.
+   `size = max(F / F_brightest, 2 ** -10) ** p`, where `F = 10 ** (-0.4 * mag)`
+   and **Length** is the length for the brightest star. **Length follows
+   brightness** sets `p`: 0 at 0%, where every selected star gets the full
+   Length, up to 0.5 at 100%, where length follows the square root of
+   brightness as diffraction spikes do in telescope images. The default, 40%,
+   gives `p = 0.2`. The floor sizes stars more than about 7.5 magnitudes
+   fainter than the brightest as if they were exactly that much fainter.
 7. **Draw, blend and mask as in Size in image.** Spike drawing, Screen
    blending, the mask, the viewer and the preview are shared.
 
@@ -174,8 +178,6 @@ replaces the loaded image's pixels.
   cores sample as white.
 - Online catalogs (Gaia, Tycho-2) when the local catalog isn't installed,
   loaded in the background because servers can take over a minute to fail.
-- A control for how strongly spike length follows brightness, if one fixed
-  curve doesn't suit every field.
 
 ## Testing
 

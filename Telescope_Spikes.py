@@ -184,6 +184,7 @@ DEFAULT_SETTINGS = {
     "star_source": "catalog",
     "magnitude_limit": 10.0,
     "magnitude_fade": 0.5,
+    "length_follows_brightness": 40.0,
     "min_diameter": 100.0,
     "feather": 40.0,
     "highlight": False,
@@ -565,10 +566,23 @@ CATALOG_PEAK_SEARCH = 3.0
 CATALOG_RING = (8.0, 14.0)
 CATALOG_RING_WIDTH = 6.0
 CATALOG_RING_MAX = 160.0
-# Spike length factor: (star flux / brightest selected star flux) ** exponent,
-# never below the floor.
-CATALOG_SIZE_EXPONENT = 0.2
-CATALOG_SIZE_FLOOR = 0.25
+# Spike length factor of a catalog star: (its flux / the brightest selected
+# star's flux) ** exponent. Length follows brightness sets the exponent, from
+# 0 at 0% (equal lengths) to CATALOG_SIZE_EXPONENT_MAX at 100%, where length
+# follows the square root of brightness as diffraction spikes do in telescope
+# images. Stars more than CATALOG_FLUX_RATIO_FLOOR (about 7.5 magnitudes)
+# fainter than the brightest selected star are sized as if they were exactly
+# that much fainter.
+CATALOG_SIZE_EXPONENT_MAX = 0.5
+CATALOG_FLUX_RATIO_FLOOR = 2.0 ** -10
+
+
+def catalog_length_exponent(length_follows_brightness: float) -> float:
+    """Exponent of the catalog spike length factor for a Length follows
+    brightness setting, in percent."""
+    percent = min(max(float(length_follows_brightness), 0.0), 100.0)
+    return percent / 100.0 * CATALOG_SIZE_EXPONENT_MAX
+
 # Plate-solution check: the brightest catalog stars, how many are needed,
 # the share that must land on a star, and how far above the background noise
 # a star's peak must be.
@@ -1178,12 +1192,17 @@ class CatalogStars:
         return smoothstep(t)
 
     def emitters(
-        self, weights: np.ndarray, shape: tuple[int, int]
+        self,
+        weights: np.ndarray,
+        shape: tuple[int, int],
+        length_exponent: float = catalog_length_exponent(
+            DEFAULT_SETTINGS["length_follows_brightness"]
+        ),
     ) -> list[Emitter]:
         """
         One point emitter per selected star, positioned in working-resolution
         coordinates. Spike length follows the star's catalog flux relative to
-        the brightest selected star.
+        the brightest selected star, raised to ``length_exponent``.
         """
         selected = np.flatnonzero(weights > SELECTION_EPSILON)
         if selected.size == 0:
@@ -1192,8 +1211,8 @@ class CatalogStars:
         col_factor = coordinate_factor(self.shape[1], shape[1])
         magnitudes = self.magnitudes[selected]
         flux_ratio = np.power(10.0, -0.4 * (magnitudes - magnitudes.min()))
-        sizes = np.clip(
-            np.power(flux_ratio, CATALOG_SIZE_EXPONENT), CATALOG_SIZE_FLOOR, 1.0
+        sizes = np.power(
+            np.clip(flux_ratio, CATALOG_FLUX_RATIO_FLOOR, 1.0), float(length_exponent)
         )
         emitters = []
         for index, size in zip(selected, sizes):
@@ -1955,6 +1974,7 @@ def render_spikes(
     blocked_mask: np.ndarray | None = None,
     fringes: float = 0.0,
     fringe_spacing: float = DEFAULT_SETTINGS["fringe_spacing"],
+    sizing: dict | None = None,
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Screen-blend star spikes onto ``base_rgb`` for the stars that
@@ -1966,10 +1986,12 @@ def render_spikes(
     ``secondary_length_ratio``. ``length``, ``width`` and ``fringe_spacing``
     are in full-resolution pixels; ``render_scale`` is the number of
     working-resolution pixels per full-resolution pixel. ``fringes`` (0–1)
-    adds diffraction fringes. Where ``blocked_mask`` is 1.0 the image is
-    returned unchanged, and stars whose center is blocked get no spikes.
+    adds diffraction fringes. ``sizing`` holds keyword arguments for
+    ``stars.emitters``, such as a catalog's ``length_exponent``. Where
+    ``blocked_mask`` is 1.0 the image is returned unchanged, and stars whose
+    center is blocked get no spikes.
     """
-    emitters = stars.emitters(weights, base_rgb.shape[:2])
+    emitters = stars.emitters(weights, base_rgb.shape[:2], **(sizing or {}))
     selection_weight = stars.pixel_selection(weights, base_rgb.shape[:2])
     if blocked_mask is not None:
         allowed = 1.0 - np.clip(blocked_mask, 0.0, 1.0)
@@ -3446,6 +3468,9 @@ class TelescopeSpikesWindow(QMainWindow):
         self.magnitude_fade_control = NumericControl(
             *MAGNITUDE_FADE_RANGE, 0.1, defaults["magnitude_fade"], 1, " mag"
         )
+        self.length_follows_brightness_control = NumericControl(
+            0, 100, 1, defaults["length_follows_brightness"], 0, "%"
+        )
         self.min_diameter_control = NumericControl(
             1, 300, 1, defaults["min_diameter"], 0, " px"
         )
@@ -3651,6 +3676,17 @@ class TelescopeSpikesWindow(QMainWindow):
             self.magnitude_fade_control,
             "Stars up to this many magnitudes fainter than the limit get "
             "spikes that fade in with brightness.",
+        )
+        self.add_form_row(
+            selection_form,
+            "Length follows brightness",
+            self.length_follows_brightness_control,
+            "How much shorter the spikes of fainter stars are than those of "
+            "the brightest selected star.\n"
+            "0%: every selected star gets spikes of the full Length.\n"
+            "100%: length follows the square root of the star's brightness, as "
+            "diffraction spikes do in telescope images. A star 5 magnitudes "
+            "fainter gets spikes a tenth as long.",
         )
         self.add_form_row(
             selection_form,
@@ -3920,6 +3956,7 @@ class TelescopeSpikesWindow(QMainWindow):
             self.star_source_combo,
             self.magnitude_limit_control,
             self.magnitude_fade_control,
+            self.length_follows_brightness_control,
             self.min_diameter_control,
             self.feather_control,
             self.highlight_checkbox,
@@ -4042,7 +4079,11 @@ class TelescopeSpikesWindow(QMainWindow):
     def update_star_source_controls(self, *_args) -> None:
         """Show the selection controls of the star source in use."""
         catalog = self.star_source() == "catalog"
-        for control in (self.magnitude_limit_control, self.magnitude_fade_control):
+        for control in (
+            self.magnitude_limit_control,
+            self.magnitude_fade_control,
+            self.length_follows_brightness_control,
+        ):
             self.selection_form.setRowVisible(control, catalog)
         for control in (self.min_diameter_control, self.feather_control):
             self.selection_form.setRowVisible(control, not catalog)
@@ -4179,14 +4220,21 @@ class TelescopeSpikesWindow(QMainWindow):
                 "magnitude_limit": self.magnitude_limit_control.value(),
                 "magnitude_fade": self.magnitude_fade_control.value(),
             }
+            sizing = {
+                "length_exponent": catalog_length_exponent(
+                    self.length_follows_brightness_control.value()
+                )
+            }
         else:
             selection = {
                 "min_diameter": max(1.0, self.min_diameter_control.value()),
                 "feather": max(0.1, self.feather_control.value()),
             }
+            sizing = {}
         return {
             "star_source": star_source,
             "selection": selection,
+            "sizing": sizing,
             "strength": self.strength_control.value(),
             "length": max(2.0, self.length_control.value()),
             "width": max(0.0, self.width_control.value()),
@@ -4206,6 +4254,7 @@ class TelescopeSpikesWindow(QMainWindow):
             "star_source": self.preferred_star_source,
             "magnitude_limit": self.magnitude_limit_control.value(),
             "magnitude_fade": self.magnitude_fade_control.value(),
+            "length_follows_brightness": self.length_follows_brightness_control.value(),
             "min_diameter": self.min_diameter_control.value(),
             "feather": self.feather_control.value(),
             "highlight": self.highlight_checkbox.isChecked(),
@@ -4229,6 +4278,9 @@ class TelescopeSpikesWindow(QMainWindow):
         self.show_star_source(settings["star_source"])
         self.magnitude_limit_control.setValue(settings["magnitude_limit"])
         self.magnitude_fade_control.setValue(settings["magnitude_fade"])
+        self.length_follows_brightness_control.setValue(
+            settings["length_follows_brightness"]
+        )
         self.min_diameter_control.setValue(settings["min_diameter"])
         self.feather_control.setValue(settings["feather"])
         self.highlight_checkbox.setChecked(settings["highlight"])
@@ -4256,6 +4308,7 @@ class TelescopeSpikesWindow(QMainWindow):
         return {
             "magnitude_limit": self.magnitude_limit_control,
             "magnitude_fade": self.magnitude_fade_control,
+            "length_follows_brightness": self.length_follows_brightness_control,
             "min_diameter": self.min_diameter_control,
             "feather": self.feather_control,
             "angle": self.angle_control,

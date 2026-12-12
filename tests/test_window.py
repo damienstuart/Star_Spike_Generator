@@ -231,6 +231,7 @@ CHANGED_SETTINGS = {
     "star_source": "image",
     "magnitude_limit": 8.5,
     "magnitude_fade": 1.0,
+    "length_follows_brightness": 75.0,
     "min_diameter": 60.0,
     "feather": 12.5,
     "highlight": True,
@@ -870,7 +871,9 @@ def test_strokes_land_where_drawn_while_a_new_preview_renders(driver):
     window.timer.stop()
     assert window.preview_scale != shown_scale
     driver.drag(SQUARE)
-    tolerance = 0.5 / (viewer.zoom * shown_scale)
+    # Half a screen pixel, plus room for floating-point rounding when a point
+    # lands exactly on the half-pixel boundary.
+    tolerance = 0.5 / (viewer.zoom * shown_scale) + 1e-9
     for (x, y), (stroke_x, stroke_y) in zip(SQUARE, window.mask_strokes[-1].points):
         assert abs(stroke_x - x / shown_scale) <= tolerance
         assert abs(stroke_y - y / shown_scale) <= tolerance
@@ -908,7 +911,9 @@ def test_a_stroke_in_progress_continues_on_the_new_preview(driver):
         (middle[0] / old_scale, middle[1] / old_scale),
         (end[0] / new_scale, end[1] / new_scale),
     ]
-    tolerance = 0.5 / min(old_zoom * old_scale, viewer.zoom * new_scale)
+    # Half a screen pixel, plus room for floating-point rounding when a point
+    # lands exactly on the half-pixel boundary.
+    tolerance = 0.5 / min(old_zoom * old_scale, viewer.zoom * new_scale) + 1e-9
     assert len(stroke.points) == 3
     for (x, y), (stroke_x, stroke_y) in zip(expected, stroke.points):
         assert abs(stroke_x - x) <= tolerance
