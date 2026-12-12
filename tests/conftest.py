@@ -40,7 +40,9 @@ def messages(monkeypatch) -> list[tuple[str, str]]:
         ssg,
         "QMessageBox",
         types.SimpleNamespace(
-            information=recorder("information"), critical=recorder("critical")
+            information=recorder("information"),
+            warning=recorder("warning"),
+            critical=recorder("critical"),
         ),
     )
     return shown

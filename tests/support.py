@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import contextlib
 import functools
+import gzip
 import importlib.util
 import math
 import os
@@ -193,6 +194,15 @@ class SolvedFakeSiril(FakeSiril):
     display on; run from an "@script.ssf" command script it does neither.
     "show -clear" removes the markers. Options make command scripts, the
     local catalog or "show" fail.
+
+    With ``solved`` False the image starts without a plate solution. As in
+    Siril, get_image_fits_header returns the cards one per line without an
+    END card, followed by the C string terminator, and a header sent with
+    set_image_metadata_from_header_string is read only up to its first NUL.
+    That header gives the image a plate solution when it has CTYPE1, centered
+    on its CRVAL1 and CRVAL2, and removes it otherwise. ``header_rejected``
+    makes Siril refuse headers and ``header_ignored`` makes it take them
+    without loading a plate solution.
     """
 
     RA_CENTER, DEC_CENTER = 150.0, 20.0
@@ -207,6 +217,9 @@ class SolvedFakeSiril(FakeSiril):
         catalog_installed: bool = True,
         flipped: bool = False,
         show_fails: bool = False,
+        solved: bool = True,
+        header_rejected: bool = False,
+        header_ignored: bool = False,
     ):
         super().__init__(data)
         self.height, self.width = data.shape[:2]
@@ -222,19 +235,56 @@ class SolvedFakeSiril(FakeSiril):
         self.commands: list[tuple[str, ...]] = []
         self.markers_shown = False
         self.annotations_on = False
+        self.solved = solved
+        self.ra_center, self.dec_center = self.RA_CENTER, self.DEC_CENTER
+        self.header_rejected = header_rejected
+        self.header_ignored = header_ignored
+        self.header_cards = image_header_cards(
+            self.width, self.height, extra=[fits_card("EXPTIME", 60.0)]
+        )
+        self.header_sets: list[str] = []
+
+    def get_image_fits_header(self) -> str:
+        return "".join(card.rstrip() + "\n" for card in self.header_cards) + "\x00"
+
+    def set_image_metadata_from_header_string(self, header: str) -> bool:
+        self.header_sets.append(header)
+        if self.header_rejected:
+            raise RuntimeError("Siril refused the header")
+        # Siril reads the header as a C string.
+        header = header.split("\x00", 1)[0]
+        lines = [line for line in header.split("\n") if line.strip()]
+        assert all(len(line) <= 80 for line in lines)
+        self.header_cards = [
+            line.ljust(80) for line in lines if line.rstrip() != "END"
+        ]
+        if self.header_ignored:
+            return True
+        values = ssg.header_values(self.header_cards)
+        self.solved = "CTYPE1" in values
+        if self.solved:
+            self.ra_center = float(values["CRVAL1"])
+            self.dec_center = float(values["CRVAL2"])
+        return True
+
+    def _require_solution(self) -> None:
+        if not self.solved:
+            raise RuntimeError("The image isn't plate-solved")
 
     def get_siril_wd(self) -> str:
         return self.workdir
 
     def pix2radec(self, x: float, y: float) -> tuple[float, float]:
+        self._require_solution()
         return (
-            self.RA_CENTER + (x - self.width / 2.0) * self.DEGREES_PER_PIXEL,
-            self.DEC_CENTER - (y - self.height / 2.0) * self.DEGREES_PER_PIXEL,
+            self.ra_center + (x - self.width / 2.0) * self.DEGREES_PER_PIXEL,
+            self.dec_center - (y - self.height / 2.0) * self.DEGREES_PER_PIXEL,
         )
 
     def radec2pix(self, ra: float, dec: float) -> tuple[float, float]:
-        x = (ra - self.RA_CENTER) / self.DEGREES_PER_PIXEL + self.width / 2.0
-        y = (self.DEC_CENTER - dec) / self.DEGREES_PER_PIXEL + self.height / 2.0
+        self._require_solution()
+        x = (ra - self.ra_center) / self.DEGREES_PER_PIXEL + self.width / 2.0
+        y = (self.dec_center - dec) / self.DEGREES_PER_PIXEL + self.height / 2.0
         return x, (self.height - y if self.flipped else y)
 
     def cmd(self, *args: str) -> None:
@@ -262,6 +312,7 @@ class SolvedFakeSiril(FakeSiril):
             self._conesearch(args, display=True)
 
     def _conesearch(self, args, display: bool) -> None:
+        self._require_solution()
         if not self.catalog_installed:
             raise RuntimeError("Command 'conesearch' failed: no local catalog")
         depth = float(args[1])
@@ -271,11 +322,98 @@ class SolvedFakeSiril(FakeSiril):
             handle.write("ra,dec,pmra,pmdec,mag,teff,source_id\n")
             for row, column, magnitude in self.stars:
                 if magnitude <= depth:
-                    ra, dec = self.pix2radec(column + 0.5, row + 0.5)
+                    # The catalog holds the true sky positions, whatever
+                    # plate solution the image has.
+                    ra = self.RA_CENTER + (column + 0.5 - self.width / 2.0) * self.DEGREES_PER_PIXEL
+                    dec = self.DEC_CENTER - (row + 0.5 - self.height / 2.0) * self.DEGREES_PER_PIXEL
                     handle.write(f"{ra:.9f},{dec:.9f},1.5,-2.0,{magnitude:.4f},5600,\n")
         if display:
             self.markers_shown = True
             self.annotations_on = True
+
+
+FITS_END = "END".ljust(80)
+
+
+def fits_card(keyword: str, value=None, comment: str = "") -> str:
+    """An 80-character FITS header card; a keyword alone without ``value``."""
+    if value is None:
+        return keyword.ljust(80)
+    if isinstance(value, bool):
+        text = ("T" if value else "F").rjust(20)
+    elif isinstance(value, str):
+        text = ("'" + value.replace("'", "''").ljust(8) + "'").ljust(20)
+    else:
+        text = repr(value).rjust(20)
+    card = f"{keyword:<8}= {text}"
+    if comment:
+        card += f" / {comment}"
+    return card.ljust(80)[:80]
+
+
+def image_header_cards(
+    width: int, height: int, top_down: bool = False, extra=()
+) -> list[str]:
+    """Header cards of a FITS file holding a width × height RGB image."""
+    cards = [
+        fits_card("SIMPLE", True),
+        fits_card("BITPIX", -32),
+        fits_card("NAXIS", 3),
+        fits_card("NAXIS1", width),
+        fits_card("NAXIS2", height),
+        fits_card("NAXIS3", 3),
+    ]
+    if top_down:
+        cards.append(fits_card("ROWORDER", "TOP-DOWN"))
+    return cards + list(extra)
+
+
+def plate_solution_cards(ra: float = 150.0, dec: float = 20.0) -> list[str]:
+    """The header cards of a plate solution centered on ``ra``, ``dec``."""
+    scale = SolvedFakeSiril.DEGREES_PER_PIXEL
+    return [
+        fits_card("OBJCTRA", "10 00 00.000"),
+        fits_card("OBJCTDEC", "+20 00 00.000"),
+        fits_card("RA", ra),
+        fits_card("DEC", dec),
+        fits_card("CTYPE1", "RA---TAN-SIP"),
+        fits_card("CTYPE2", "DEC--TAN-SIP"),
+        fits_card("CUNIT1", "deg"),
+        fits_card("CUNIT2", "deg"),
+        fits_card("EQUINOX", 2000.0),
+        fits_card("CRPIX1", 600.5),
+        fits_card("CRPIX2", 450.5),
+        fits_card("CRVAL1", ra),
+        fits_card("CRVAL2", dec),
+        fits_card("CDELT1", -scale),
+        fits_card("CDELT2", scale),
+        fits_card("PC1_1", 1.0),
+        fits_card("PC1_2", 0.0),
+        fits_card("PC2_1", 0.0),
+        fits_card("PC2_2", 1.0),
+        fits_card("A_ORDER", 2),
+        fits_card("A_2_0", 1.5e-8),
+        fits_card("B_ORDER", 2),
+        fits_card("B_0_2", -2.5e-8),
+        fits_card("PLTSOLVD", True, "Siril internal solve"),
+    ]
+
+
+def write_fits_file(path, *headers: list[str], compress: bool = False) -> str:
+    """
+    Write FITS headers, each padded to whole 2880-byte blocks, followed by a
+    block of zero data. Gzip-compressed with ``compress``.
+    """
+    content = b""
+    for cards in headers:
+        text = "".join(cards) + FITS_END
+        text += " " * (-len(text) % 2880)
+        content += text.encode("ascii")
+    content += bytes(2880)
+    opener = gzip.open if compress else open
+    with opener(path, "wb") as handle:
+        handle.write(content)
+    return str(path)
 
 
 def flux_magnitude(*magnitudes: float) -> float:
