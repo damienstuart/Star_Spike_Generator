@@ -59,12 +59,52 @@ def test_selection_and_spike_sections_start_expanded(driver):
     assert driver.window.spikes_section.is_expanded()
 
 
-def test_alternate_length_is_available_for_six_and_eight_spikes(driver):
+def test_pattern_list_offers_every_pattern(driver):
+    combo = driver.window.spike_pattern_combo
+    assert [combo.itemData(i) for i in range(combo.count())] == [
+        "4", "6", "8", "jwst", "roman"
+    ]
+    assert combo.currentData() == "4"
+
+
+def test_secondary_length_is_available_for_patterns_with_secondary_spikes(driver):
     window = driver.window
-    for count, available in ((4, False), (6, True), (8, True), (4, False)):
-        driver.select_combo_data(window.spike_count_combo, count)
+    for pattern, available in (
+        ("4", False), ("6", True), ("8", True), ("jwst", True), ("roman", False), ("4", False)
+    ):
+        driver.select_combo_data(window.spike_pattern_combo, pattern)
         assert window.alternate_length_control.isEnabled() == available
         assert window.alternate_length_label.isEnabled() == available
+
+
+def test_fringe_spacing_is_available_only_with_fringes(driver):
+    window = driver.window
+    assert window.fringes_control.value() == 0.0
+    assert not window.fringe_spacing_control.isEnabled()
+    assert not window.fringe_spacing_label.isEnabled()
+    window.fringes_control.setValue(40.0)
+    driver.process_events()
+    assert window.fringe_spacing_control.isEnabled()
+    assert window.fringe_spacing_label.isEnabled()
+    window.fringes_control.setValue(0.0)
+    driver.process_events()
+    assert not window.fringe_spacing_control.isEnabled()
+
+
+def test_spike_parameters_carry_the_pattern_and_fringes(driver):
+    window = driver.window
+    driver.select_combo_data(window.spike_pattern_combo, "jwst")
+    window.alternate_length_control.setValue(35.0)
+    window.fringes_control.setValue(80.0)
+    window.fringe_spacing_control.setValue(12.5)
+    window.angle_control.setValue(150.0)
+    driver.process_events()
+    parameters = window.spike_parameters()
+    assert parameters["pattern"] == "jwst"
+    assert parameters["secondary_length_ratio"] == pytest.approx(0.35)
+    assert parameters["fringes"] == pytest.approx(0.8)
+    assert parameters["fringe_spacing"] == 12.5
+    assert parameters["angle"] == 150.0
 
 
 def test_every_control_has_a_tooltip(driver):
@@ -111,12 +151,14 @@ CHANGED_SETTINGS = {
     "min_diameter": 60.0,
     "feather": 12.5,
     "highlight": True,
-    "spike_count": 8,
-    "angle": 30.0,
+    "spike_pattern": "jwst",
+    "angle": 130.0,
     "length": 250.0,
     "alternate_length": 45.0,
     "width": 1.5,
     "strength": 1.2,
+    "fringes": 70.0,
+    "fringe_spacing": 12.5,
     "preview_resolution": 1200,
     "mask_mode": "include",
     "brush_size": 80.0,
@@ -172,6 +214,7 @@ def test_saved_settings_open_in_the_next_window(open_window, monkeypatch):
     assert window.viewer.source_image.width() == window.preview_base.shape[1]
     # Saved values reach everything that depends on them.
     assert window.alternate_length_control.isEnabled()
+    assert window.fringe_spacing_control.isEnabled()
     assert window.viewer.mask_visible and window.viewer.include_mode
     assert window.viewer.brush_diameter == pytest.approx(80.0 * window.preview_scale)
     assert not window.mask_enabled_checkbox.isChecked()
@@ -201,7 +244,8 @@ def test_unusable_saved_values_use_the_defaults(settings_folder, open_window):
         "[General]\n"
         "width=wide\n"
         "angle=nan\n"
-        "spike_count=5\n"
+        "spike_pattern=hexagon\n"
+        "fringes=lots\n"
         "preview_resolution=1000\n"
         "mask_mode=sideways\n"
         "highlight=true\n"
@@ -216,6 +260,30 @@ def test_unusable_saved_values_use_the_defaults(settings_folder, open_window):
     window = open_window().window
     assert window.length_control.value() == 600.0
     assert window.current_settings() == dict(expected, length=600.0)
+
+
+@pytest.mark.parametrize("count", ["4", "6", "8"])
+def test_settings_with_a_spike_count_open_with_that_pattern(settings_folder, count):
+    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text(f"[General]\nspike_count={count}\nalternate_length=45\n")
+    settings = ssg.load_settings(ssg.settings_store())
+    assert settings["spike_pattern"] == count
+    assert settings["alternate_length"] == 45.0
+
+
+def test_a_saved_pattern_wins_over_an_old_spike_count(settings_folder):
+    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text("[General]\nspike_count=8\nspike_pattern=roman\n")
+    assert ssg.load_settings(ssg.settings_store())["spike_pattern"] == "roman"
+
+
+def test_an_unknown_old_spike_count_uses_the_default_pattern(settings_folder):
+    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text("[General]\nspike_count=5\n")
+    assert ssg.load_settings(ssg.settings_store())["spike_pattern"] == "4"
 
 
 def test_reset_to_defaults_keeps_the_painted_mask(driver):

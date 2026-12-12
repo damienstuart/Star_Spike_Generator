@@ -10,9 +10,12 @@ galaxies get spikes only on stars; stars-only images can instead have their
 stars detected in the image.
 
 Features:
-  * 4, 6 or 8 spikes per star, with a separate length for alternating spikes
-    in 6- and 8-spike patterns. Spikes are equally bright at every angle and
-    meet at the star no brighter than a single spike.
+  * Spike patterns: 4, 6 or 8 spikes, or the JWST and Roman space-telescope
+    patterns (the 4-spike cross is Hubble's), with a separate length for
+    secondary spikes. Spikes are equally bright at every angle and meet at the
+    star no brighter than a single spike.
+  * Optional diffraction fringes: beaded spikes whose beads separate into
+    color bands away from the star.
   * Catalog brightness: every catalog star at least as bright as the magnitude
     limit gets full spikes, and slightly fainter stars fade in. Spike length
     follows catalog brightness. Stars the image can't separate get one set of
@@ -142,9 +145,25 @@ PREVIEW_RESOLUTIONS = (
     ("Preview: 3200 px", 3200),
     ("Preview: Full resolution", 0),
 )
-SPIKE_COUNTS = (4, 6, 8)
-# Spike counts that expose the alternate-length control.
-ALTERNATING_SPIKE_COUNTS = (6, 8)
+# Spike patterns offered, as (key, label). spike_pattern_arms gives each
+# pattern's arms.
+SPIKE_PATTERNS = (
+    ("4", "4 spikes (Hubble)"),
+    ("6", "6 spikes"),
+    ("8", "8 spikes"),
+    ("jwst", "JWST (6 + 2)"),
+    ("roman", "Roman (12)"),
+)
+# Patterns with arms drawn at the secondary length.
+SECONDARY_LENGTH_PATTERNS = ("6", "8", "jwst")
+# Roman's spikes come in pairs this many degrees either side of every
+# multiple of 60°.
+ROMAN_PAIR_HALF_ANGLE = 12.5
+# Wavelengths of the red, green and blue channels relative to green
+# (650, 550 and 450 nm). Diffraction fringes scale with wavelength.
+FRINGE_WAVELENGTH_RATIOS = (650.0 / 550.0, 1.0, 450.0 / 550.0)
+# Anti-aliasing blur of fringe beads, in working pixels.
+FRINGE_ANTIALIAS_SIGMA = 0.5
 MASK_MODES = ("exclude", "include")
 # How stars are chosen: by catalog magnitude on plate-solved images, or by
 # size measured in the image.
@@ -158,7 +177,7 @@ BRUSH_SIZE_STEP = 1.25  # factor applied by the [ and ] shortcuts
 
 # Control values on first run and for Reset to defaults. The keys are also
 # the names the last-used settings are saved under. Sizes are in
-# full-resolution pixels; the alternate length is a percentage.
+# full-resolution pixels; the secondary length and fringes are percentages.
 DEFAULT_SETTINGS = {
     "star_source": "catalog",
     "magnitude_limit": 10.0,
@@ -166,12 +185,14 @@ DEFAULT_SETTINGS = {
     "min_diameter": 100.0,
     "feather": 40.0,
     "highlight": False,
-    "spike_count": 4,
+    "spike_pattern": "4",
     "angle": 0.0,
     "length": 400.0,
     "alternate_length": 60.0,
     "width": 3.0,
     "strength": 0.75,
+    "fringes": 0.0,
+    "fringe_spacing": 40.0,
     "preview_resolution": PREVIEW_MAX,
     "mask_mode": "exclude",
     "brush_size": 120.0,
@@ -1541,21 +1562,161 @@ def strip_pixels(
 SPIKE_BATCH_PIXELS = 4_000_000
 
 
+class SpikeArms(NamedTuple):
+    """
+    The arms of a spike pattern: directions in radians, counter-clockwise
+    from the pattern's angle, and lengths relative to the spike length.
+    """
+
+    directions: np.ndarray
+    length_ratios: np.ndarray
+
+
+def spike_pattern_arms(pattern: str, secondary_length_ratio: float = 1.0) -> SpikeArms:
+    """
+    Arms of a pattern from SPIKE_PATTERNS. Arms listed in
+    SECONDARY_LENGTH_PATTERNS use ``secondary_length_ratio``.
+
+    - "4", "6", "8": evenly spaced arms starting at the angle; in the 6 and
+      8-spike patterns every second arm (1, 3, 5, …) is secondary.
+    - "jwst": six main arms 60° apart, one pair perpendicular to the angle,
+      from the edges of the hexagonal mirror segments; a secondary pair along
+      the angle, from the vertical secondary-mirror strut. At angle 0 the main
+      pair is vertical and the short pair horizontal.
+    - "roman": twelve arms in pairs ROMAN_PAIR_HALF_ANGLE either side of every
+      multiple of 60°, one pair per secondary-mirror strut.
+    """
+    secondary_length_ratio = max(float(secondary_length_ratio), 0.0)
+    if pattern in ("4", "6", "8"):
+        count = int(pattern)
+        directions = np.arange(count) * (2.0 * np.pi / count)
+        ratios = np.ones(count)
+        if pattern != "4":
+            ratios[1::2] = secondary_length_ratio
+    elif pattern == "jwst":
+        directions = np.deg2rad(np.array([30.0, 90.0, 150.0, 210.0, 270.0, 330.0, 0.0, 180.0]))
+        ratios = np.array([1.0] * 6 + [secondary_length_ratio] * 2)
+    elif pattern == "roman":
+        centers = 60.0 * np.arange(6)
+        degrees = np.sort(
+            np.concatenate([centers - ROMAN_PAIR_HALF_ANGLE, centers + ROMAN_PAIR_HALF_ANGLE])
+            % 360.0
+        )
+        directions = np.deg2rad(degrees)
+        ratios = np.ones(degrees.size)
+    else:
+        raise ValueError(f"Unknown spike pattern {pattern!r}")
+    return SpikeArms(directions, ratios)
+
+
+def smallest_arm_gap(directions: np.ndarray) -> float:
+    """Smallest angle, in radians, between neighboring arm directions."""
+    if directions.size < 2:
+        return 2.0 * np.pi
+    ordered = np.sort(np.mod(directions, 2.0 * np.pi))
+    gaps = np.diff(np.append(ordered, ordered[0] + 2.0 * np.pi))
+    return float(gaps.min())
+
+
+def fringe_scales(fringes: float, channels: int) -> np.ndarray:
+    """
+    Per-channel wavelength scale of the fringe pattern and arm length:
+    FRINGE_WAVELENGTH_RATIOS with their difference from 1 scaled by
+    ``fringes`` (0–1). Mono images use the green scale, 1.
+    """
+    if channels != 3:
+        return np.ones(channels)
+    ratios = np.array(FRINGE_WAVELENGTH_RATIOS)
+    return 1.0 + (ratios - 1.0) * float(fringes)
+
+
+def fringe_depths(
+    fringes: float,
+    spacing: float,
+    width: float,
+    render_scale: float,
+    arm_angles: np.ndarray,
+    scales: np.ndarray,
+) -> np.ndarray:
+    """
+    Depth of the bead pattern for each arm direction (rows) and channel
+    (columns): ``fringes`` reduced by the spike-width blur, a half-pixel
+    anti-aliasing blur, and averaging over a working pixel's footprint along
+    the arm. Beads fade out before they become finer than the pixels can
+    show, so they average out instead of producing moiré, and reduced
+    previews match full resolution averaged down.
+    """
+    depths = np.zeros((arm_angles.size, scales.size))
+    blur_variance = (width * render_scale) ** 2 + FRINGE_ANTIALIAS_SIGMA**2
+    for row, theta in enumerate(arm_angles):
+        wide, narrow = pixel_footprint(theta)
+        for column, scale in enumerate(scales):
+            # Bead frequency, in cycles per working pixel.
+            frequency = 1.0 / (spacing * scale * render_scale)
+            if wide * frequency >= 1.0:
+                continue  # beyond the footprint's main lobe: no beads
+            blur = np.exp(-2.0 * np.pi**2 * blur_variance * frequency**2)
+            footprint = np.sinc(wide * frequency) * np.sinc(narrow * frequency)
+            depths[row, column] = fringes * blur * footprint
+    return depths
+
+
+def fringe_channel_levels(
+    level: np.ndarray,
+    along: np.ndarray,
+    falloff_steps: np.ndarray,
+    falloff_table: np.ndarray,
+    channel_scales: np.ndarray,
+    channel_gain: np.ndarray,
+    depths: np.ndarray,
+    bead_steps: np.ndarray,
+) -> list[np.ndarray]:
+    """
+    Brightness of each gathered pixel in each channel with diffraction
+    fringes: the cross-section ``level`` times the channel's falloff along
+    its own arm length, its bead pattern 1 + depth·cos(phase), and its gain.
+    ``along`` is the distance from the star in working pixels (negative
+    behind it), ``falloff_steps`` the falloff table steps per working pixel
+    of each pixel's arm, and ``depths`` the bead depth per pixel (rows) and
+    channel (columns).
+    """
+    distance = np.maximum(along, 0.0)
+    falloff_last = falloff_table.size - 1
+    levels = []
+    for channel, scale in enumerate(channel_scales):
+        index = np.minimum(
+            distance * (falloff_steps / np.float32(scale)) + 0.5, falloff_last
+        ).astype(np.intp)
+        beads = np.cos(distance * bead_steps[channel])
+        beads *= depths[:, channel]
+        beads += 1.0
+        levels.append(level * falloff_table[index] * beads * channel_gain[channel])
+    return levels
+
+
 def draw_point_emitter_spikes(
     shape: tuple[int, int, int],
     emitters: list[Emitter],
     length: float,
     width: float,
     angle_degrees: float,
-    spike_count: int = 4,
-    alternate_length_ratio: float = 1.0,
+    arms: SpikeArms | None = None,
     render_scale: float = 1.0,
+    fringes: float = 0.0,
+    fringe_spacing: float = DEFAULT_SETTINGS["fringe_spacing"],
 ) -> np.ndarray:
     """
-    Draw ``spike_count`` lines from each point emitter, evenly spaced around
-    the star, starting at ``angle_degrees``. Every second arm (arm indices
-    1, 3, 5, …) is drawn at ``alternate_length_ratio`` times the length of
-    the primary arms. Each emitter's size scales its arm lengths.
+    Draw the arms of ``arms`` (by default the 4-spike pattern) from each
+    point emitter, rotated by ``angle_degrees``. Each emitter's size scales
+    its arm lengths.
+
+    ``fringes`` (0–1) adds diffraction fringes: the brightness along each arm
+    is modulated by beads ``fringe_spacing`` full-resolution pixels apart in
+    green light. In color images each channel's beads are spaced, and its
+    arms lengthened, in proportion to its wavelength (see fringe_scales), and
+    its brightness divided by the same factor so every channel carries the
+    same light. The beads therefore separate into color bands away from the
+    star while the spikes stay neutral overall.
 
     Each arm is drawn directly at its final width, and overlapping arms
     combine by taking the brighter value. Where the arms meet at the star
@@ -1577,9 +1738,11 @@ def draw_point_emitter_spikes(
     render_scale = max(float(render_scale), 1e-6)
     length = max(float(length), 2.0)
     width = max(float(width), 0.0)
-    arm_count = max(1, int(spike_count))
-    alternate_length_ratio = max(float(alternate_length_ratio), 0.0)
+    if arms is None:
+        arms = spike_pattern_arms("4")
+    arm_count = arms.directions.size
     base_angle = np.deg2rad(float(angle_degrees))
+    fringes = float(np.clip(fringes, 0.0, 1.0))
 
     # Per-star arm length scale and color.
     center_y = np.array([emitter[0] for emitter in emitters], dtype=np.float64)
@@ -1603,16 +1766,31 @@ def draw_point_emitter_spikes(
     colors *= spike_width_gain(width)
 
     # One entry per arm. Lengths are clamped in full-resolution pixels, then
-    # converted to the working resolution; odd-numbered arms use the
-    # alternate length.
-    arm_angles = base_angle + np.arange(arm_count) * (2.0 * np.pi / arm_count)
-    arm_ratios = np.where(np.arange(arm_count) % 2 == 1, alternate_length_ratio, 1.0)
+    # converted to the working resolution.
+    arm_angles = base_angle + arms.directions
     arm_star = np.repeat(np.arange(len(emitters)), arm_count)
     arm_theta = np.tile(arm_angles, len(emitters))
     arm_length = (
-        np.maximum(2.0, length * np.tile(arm_ratios, len(emitters)) * emitter_scale[arm_star])
+        np.maximum(
+            2.0, length * np.tile(arms.length_ratios, len(emitters)) * emitter_scale[arm_star]
+        )
         * render_scale
     )
+    if fringes > 0.0:
+        # Each channel's arms end at their own length; pixels are gathered
+        # out to the longest.
+        channel_scales = fringe_scales(fringes, channels)
+        channel_gain = (1.0 / channel_scales).astype(np.float32)
+        depths = fringe_depths(
+            fringes, fringe_spacing, width, render_scale, arm_angles, channel_scales
+        ).astype(np.float32)
+        # Bead phase per working pixel along the arm, per channel.
+        bead_steps = (
+            2.0 * np.pi / (max(float(fringe_spacing), 1e-3) * render_scale * channel_scales)
+        ).astype(np.float32)
+        gathered_length = arm_length * float(channel_scales.max())
+    else:
+        gathered_length = arm_length
     arm_y = center_y[arm_star]
     arm_x = center_x[arm_star]
     along_x = np.cos(arm_theta)
@@ -1650,21 +1828,27 @@ def draw_point_emitter_spikes(
     # single line.
     along_start = -half_width
 
-    # Reduced previews add back part of the light dropped where spikes of
-    # different stars overlap. A star's own arms overlap only within
-    # junction_radius of its center; there they keep taking the brighter
-    # value, so the junction stays as bright as a single arm.
+    # Reduced previews add back part of the light dropped where spikes
+    # overlap. Within junction_radius of a star's center its own arms keep
+    # taking the brighter value, so the junction stays as bright as a single
+    # arm.
     overlap_gain = preview_overlap_gain(
         render_scale, width, arm_angles, cross_offsets, cross_rows
     )
     if overlap_gain > 0.0:
-        arm_spacing = 2.0 * np.pi / arm_count
-        junction_radius = 2.0 * half_width / np.sin(min(arm_spacing, 0.5 * np.pi))
+        # Measured with full-resolution lines: beyond it a star's own arms
+        # are separate at full resolution, so where the wider preview lines
+        # overlap, their light adds up in the full-resolution result.
+        arm_spacing = smallest_arm_gap(arms.directions)
+        full_half_width = render_scale * max(
+            spike_cross_extent(1.0, width, theta) for theta in arm_angles
+        )
+        junction_radius = 2.0 * full_half_width / np.sin(min(arm_spacing, 0.5 * np.pi))
         pixel_count = height * image_width
         overlap_light = np.zeros((pixel_count, channels), dtype=np.float32)
 
     # Rasterize in batches of whole arms with bounded pixel counts.
-    arm_area = (arm_length - along_start + 2.0) * (2.0 * half_width + 2.0)
+    arm_area = (gathered_length - along_start + 2.0) * (2.0 * half_width + 2.0)
     batch_of_arm = (np.cumsum(arm_area) // SPIKE_BATCH_PIXELS).astype(np.intp)
     batch_bounds = np.flatnonzero(np.diff(batch_of_arm)) + 1
     canvas_values = canvas.reshape(-1)
@@ -1675,7 +1859,7 @@ def draw_point_emitter_spikes(
             along_x[batch],
             along_y[batch],
             along_start,
-            arm_length[batch],
+            gathered_length[batch],
             half_width,
             (height, image_width),
         )
@@ -1700,20 +1884,35 @@ def draw_point_emitter_spikes(
         )
         if overlap_gain > 0.0:
             beyond_junction = along >= junction_radius
+        star_color = colors[arm_star[batch][arm]]
         # Fraction of the arm length, in falloff table steps; the cap uses
         # the center value.
         falloff_steps = (SPIKE_FALLOFF_STEPS / arm_length[batch]).astype(np.float32)
-        along *= falloff_steps[arm]
-        np.maximum(along, 0.0, out=along)
-        along += 0.5
-        falloff_index = np.minimum(along, falloff_last).astype(np.intp)
-        level *= falloff_table[falloff_index]
-        star_color = colors[arm_star[batch][arm]]
+        if fringes > 0.0:
+            channel_levels = fringe_channel_levels(
+                level,
+                along,
+                falloff_steps[arm],
+                falloff_table,
+                channel_scales,
+                channel_gain,
+                depths[profile_start // cross_stride],
+                bead_steps,
+            )
+        else:
+            along *= falloff_steps[arm]
+            np.maximum(along, 0.0, out=along)
+            along += 0.5
+            falloff_index = np.minimum(along, falloff_last).astype(np.intp)
+            level *= falloff_table[falloff_index]
+            channel_levels = [level] * channels
         if overlap_gain > 0.0:
             # Total light per pixel from arm sections beyond their star's
             # junction.
-            overlap_level = np.where(beyond_junction, level, np.float32(0.0))
             for channel in range(channels):
+                overlap_level = np.where(
+                    beyond_junction, channel_levels[channel], np.float32(0.0)
+                )
                 overlap_light[:, channel] += np.bincount(
                     pixel_index,
                     weights=overlap_level * star_color[:, channel],
@@ -1724,7 +1923,7 @@ def draw_point_emitter_spikes(
             np.maximum.at(
                 canvas_values,
                 pixel_index + channel,
-                level * star_color[:, channel],
+                channel_levels[channel] * star_color[:, channel],
             )
 
     if overlap_gain > 0.0:
@@ -1745,10 +1944,12 @@ def render_spikes(
     length: float,
     width: float,
     angle: float,
-    spike_count: int = 4,
-    alternate_length_ratio: float = 1.0,
+    pattern: str = "4",
+    secondary_length_ratio: float = 1.0,
     render_scale: float = 1.0,
     blocked_mask: np.ndarray | None = None,
+    fringes: float = 0.0,
+    fringe_spacing: float = DEFAULT_SETTINGS["fringe_spacing"],
 ) -> tuple[np.ndarray, np.ndarray]:
     """
     Screen-blend star spikes onto ``base_rgb`` for the stars that
@@ -1756,10 +1957,12 @@ def render_spikes(
     and the per-pixel star selection weight, which the preview uses to
     highlight selected stars.
 
-    ``length`` and ``width`` are in full-resolution pixels; ``render_scale``
-    is the number of working-resolution pixels per full-resolution pixel.
-    Where ``blocked_mask`` is 1.0 the image is returned unchanged, and stars
-    whose center is blocked get no spikes.
+    ``pattern`` is a key of SPIKE_PATTERNS, with its secondary arms at
+    ``secondary_length_ratio``. ``length``, ``width`` and ``fringe_spacing``
+    are in full-resolution pixels; ``render_scale`` is the number of
+    working-resolution pixels per full-resolution pixel. ``fringes`` (0–1)
+    adds diffraction fringes. Where ``blocked_mask`` is 1.0 the image is
+    returned unchanged, and stars whose center is blocked get no spikes.
     """
     emitters = stars.emitters(weights, base_rgb.shape[:2])
     selection_weight = stars.pixel_selection(weights, base_rgb.shape[:2])
@@ -1783,9 +1986,10 @@ def render_spikes(
         length,
         width,
         angle,
-        spike_count=spike_count,
-        alternate_length_ratio=alternate_length_ratio,
+        arms=spike_pattern_arms(pattern, secondary_length_ratio),
         render_scale=render_scale,
+        fringes=fringes,
+        fringe_spacing=fringe_spacing,
     )
     spike_rgb = np.clip(spike_rgb * strength, 0.0, 1.0)
 
@@ -1888,6 +2092,9 @@ def load_settings(store: QSettings) -> dict:
     are kept as saved; the controls clamp them to their ranges.
     """
     settings = dict(DEFAULT_SETTINGS)
+    # Settings saved before patterns were added have a spike count instead.
+    if not store.contains("spike_pattern") and store.contains("spike_count"):
+        settings["spike_pattern"] = str(store.value("spike_count")).strip()
     for key, default in DEFAULT_SETTINGS.items():
         if not store.contains(key):
             continue
@@ -1908,7 +2115,7 @@ def load_settings(store: QSettings) -> dict:
         settings[key] = value
     choices = {
         "star_source": STAR_SOURCES,
-        "spike_count": SPIKE_COUNTS,
+        "spike_pattern": tuple(key for key, _label in SPIKE_PATTERNS),
         "preview_resolution": tuple(side for _label, side in PREVIEW_RESOLUTIONS),
         "mask_mode": MASK_MODES,
     }
@@ -3201,14 +3408,14 @@ class SpikeGeneratorWindow(QMainWindow):
         )
 
         # Spikes.
-        self.spike_count_combo = QComboBox()
-        for count in SPIKE_COUNTS:
-            self.spike_count_combo.addItem(f"{count} spikes", count)
-        self.spike_count_combo.setCurrentIndex(
-            self.spike_count_combo.findData(defaults["spike_count"])
+        self.spike_pattern_combo = QComboBox()
+        for key, label in SPIKE_PATTERNS:
+            self.spike_pattern_combo.addItem(label, key)
+        self.spike_pattern_combo.setCurrentIndex(
+            self.spike_pattern_combo.findData(defaults["spike_pattern"])
         )
         self.angle_control = NumericControl(
-            0.0, 120.0, 1.0, defaults["angle"], 1, "°"
+            0.0, 180.0, 1.0, defaults["angle"], 1, "°"
         )
         self.length_control = NumericControl(
             2.0, 600.0, 2.0, defaults["length"], 0, " px"
@@ -3221,6 +3428,12 @@ class SpikeGeneratorWindow(QMainWindow):
         )
         self.strength_control = NumericControl(
             0.0, 2.0, 0.05, defaults["strength"], 2
+        )
+        self.fringes_control = NumericControl(
+            0.0, 100.0, 1.0, defaults["fringes"], 0, "%"
+        )
+        self.fringe_spacing_control = NumericControl(
+            2.0, 100.0, 0.5, defaults["fringe_spacing"], 1, " px"
         )
 
         # Mask.
@@ -3415,9 +3628,14 @@ class SpikeGeneratorWindow(QMainWindow):
         spikes_form = QFormLayout()
         self.add_form_row(
             spikes_form,
-            "Spike count",
-            self.spike_count_combo,
-            "Number of spikes around each star.",
+            "Pattern",
+            self.spike_pattern_combo,
+            "Spike pattern around each star:\n"
+            "4 spikes: a cross, like Hubble or a Newtonian reflector.\n"
+            "6 and 8 spikes: evenly spaced, every second spike at Secondary "
+            "length.\n"
+            "JWST: six main spikes and a short pair at Secondary length.\n"
+            "Roman: twelve spikes in pairs 25° apart.",
         )
         self.add_form_row(
             spikes_form,
@@ -3435,10 +3653,11 @@ class SpikeGeneratorWindow(QMainWindow):
         )
         self.alternate_length_label = self.add_form_row(
             spikes_form,
-            "Alternate length",
+            "Secondary length",
             self.alternate_length_control,
-            "Length of every other spike as a percentage of Length. Available "
-            "for 6- and 8-spike patterns.",
+            "Length of the secondary spikes as a percentage of Length: every "
+            "second spike in the 6- and 8-spike patterns, and the short pair "
+            "in the JWST pattern.",
         )
         self.add_form_row(
             spikes_form,
@@ -3453,6 +3672,22 @@ class SpikeGeneratorWindow(QMainWindow):
             self.strength_control,
             "Spike brightness. Each star's spikes are also scaled by the "
             "star's own brightness.",
+        )
+        self.add_form_row(
+            spikes_form,
+            "Fringes",
+            self.fringes_control,
+            "Diffraction fringes, as in space-telescope images: beads along "
+            "each spike that separate into color bands away from the star, "
+            "with red reaching farther than blue. 0 draws smooth spikes. The "
+            "total spike light and color stay the same.",
+        )
+        self.fringe_spacing_label = self.add_form_row(
+            spikes_form,
+            "Fringe spacing",
+            self.fringe_spacing_control,
+            "Distance between beads in green light, in full-resolution "
+            "pixels. Available when Fringes is above 0.",
         )
         self.spikes_section = CollapsibleSection(
             "Spikes", "Show or hide the spike shape controls."
@@ -3585,9 +3820,10 @@ class SpikeGeneratorWindow(QMainWindow):
                 control.stateChanged.connect(self.schedule_preview)
             else:
                 control.valueChanged.connect(self.schedule_preview)
-        self.spike_count_combo.currentIndexChanged.connect(
+        self.spike_pattern_combo.currentIndexChanged.connect(
             self.update_spike_controls
         )
+        self.fringes_control.valueChanged.connect(self.update_spike_controls)
         self.star_source_combo.currentIndexChanged.connect(
             self.update_star_source_controls
         )
@@ -3639,12 +3875,14 @@ class SpikeGeneratorWindow(QMainWindow):
             self.min_diameter_control,
             self.feather_control,
             self.highlight_checkbox,
-            self.spike_count_combo,
+            self.spike_pattern_combo,
             self.angle_control,
             self.length_control,
             self.alternate_length_control,
             self.width_control,
             self.strength_control,
+            self.fringes_control,
+            self.fringe_spacing_control,
         )
 
     # ----- window events -------------------------------------------------------
@@ -3709,13 +3947,16 @@ class SpikeGeneratorWindow(QMainWindow):
 
     # ----- spike controls ------------------------------------------------------
 
-    def alternating_spikes_selected(self) -> bool:
-        return self.spike_count_combo.currentData() in ALTERNATING_SPIKE_COUNTS
+    def spike_pattern(self) -> str:
+        return str(self.spike_pattern_combo.currentData())
 
     def update_spike_controls(self, *_args) -> None:
-        alternate_enabled = self.alternating_spikes_selected()
-        self.alternate_length_control.setEnabled(alternate_enabled)
-        self.alternate_length_label.setEnabled(alternate_enabled)
+        secondary_enabled = self.spike_pattern() in SECONDARY_LENGTH_PATTERNS
+        self.alternate_length_control.setEnabled(secondary_enabled)
+        self.alternate_length_label.setEnabled(secondary_enabled)
+        fringes_enabled = self.fringes_control.value() > 0.0
+        self.fringe_spacing_control.setEnabled(fringes_enabled)
+        self.fringe_spacing_label.setEnabled(fringes_enabled)
 
     # ----- star source -----------------------------------------------------------
 
@@ -3885,13 +4126,10 @@ class SpikeGeneratorWindow(QMainWindow):
             "length": max(2.0, self.length_control.value()),
             "width": max(0.0, self.width_control.value()),
             "angle": self.angle_control.value(),
-            "spike_count": int(self.spike_count_combo.currentData()),
-            # 4-spike patterns always use uniform spike lengths.
-            "alternate_length_ratio": (
-                self.alternate_length_control.value() / 100.0
-                if self.alternating_spikes_selected()
-                else 1.0
-            ),
+            "pattern": self.spike_pattern(),
+            "secondary_length_ratio": self.alternate_length_control.value() / 100.0,
+            "fringes": self.fringes_control.value() / 100.0,
+            "fringe_spacing": max(1.0, self.fringe_spacing_control.value()),
             "render_scale": self.preview_scale if preview else 1.0,
         }
 
@@ -3906,12 +4144,14 @@ class SpikeGeneratorWindow(QMainWindow):
             "min_diameter": self.min_diameter_control.value(),
             "feather": self.feather_control.value(),
             "highlight": self.highlight_checkbox.isChecked(),
-            "spike_count": int(self.spike_count_combo.currentData()),
+            "spike_pattern": self.spike_pattern(),
             "angle": self.angle_control.value(),
             "length": self.length_control.value(),
             "alternate_length": self.alternate_length_control.value(),
             "width": self.width_control.value(),
             "strength": self.strength_control.value(),
+            "fringes": self.fringes_control.value(),
+            "fringe_spacing": self.fringe_spacing_control.value(),
             "preview_resolution": int(self.preview_resolution_combo.currentData()),
             "mask_mode": str(self.mask_mode_combo.currentData()),
             "brush_size": self.brush_size_control.value(),
@@ -3927,14 +4167,16 @@ class SpikeGeneratorWindow(QMainWindow):
         self.min_diameter_control.setValue(settings["min_diameter"])
         self.feather_control.setValue(settings["feather"])
         self.highlight_checkbox.setChecked(settings["highlight"])
-        self.spike_count_combo.setCurrentIndex(
-            self.spike_count_combo.findData(settings["spike_count"])
+        self.spike_pattern_combo.setCurrentIndex(
+            self.spike_pattern_combo.findData(settings["spike_pattern"])
         )
         self.angle_control.setValue(settings["angle"])
         self.length_control.setValue(settings["length"])
         self.alternate_length_control.setValue(settings["alternate_length"])
         self.width_control.setValue(settings["width"])
         self.strength_control.setValue(settings["strength"])
+        self.fringes_control.setValue(settings["fringes"])
+        self.fringe_spacing_control.setValue(settings["fringe_spacing"])
         self.preview_resolution_combo.setCurrentIndex(
             self.preview_resolution_combo.findData(settings["preview_resolution"])
         )
