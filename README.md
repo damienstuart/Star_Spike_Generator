@@ -18,6 +18,9 @@ back to Siril as a single undoable step.
     set of spikes.
   - **Size in image** (stars-only images): stars detected in the image,
     chosen and sized by diameter.
+- A stars-only image saved without its header, as some star-removal tools do,
+  can take the plate solution from the original or starless image, so
+  Catalog brightness works on it too.
 - Spike color and brightness follow each star's own color and brightness,
   measured against its local background, so stars on bright nebulosity are
   measured correctly.
@@ -87,6 +90,15 @@ release. Saved settings are stored separately and are kept.
 2. Run the script. On a plate-solved image it uses **Catalog brightness**;
    otherwise it detects the stars in the image, which takes a few seconds on
    large images.
+
+   If the image lost its plate solution but another file of the same image
+   has one, such as the original or the starless image saved by a
+   star-removal tool, click **Copy plate solution…** under **Select stars
+   by** and choose that FITS file. It must have the same size and crop. The
+   script copies the plate solution into the image in Siril and switches to
+   Catalog brightness. If the catalog stars don't line up with the image's
+   stars, the copy is removed again and the image is left as it was. The
+   image keeps the copied plate solution when you send the result.
 3. Set **Magnitude limit** (Catalog brightness) or **Minimum diameter** (Size
    in image) so that only the stars you want get spikes. Turn on **Highlight
    selected stars** to see which ones are selected.

@@ -63,13 +63,16 @@ from __future__ import annotations
 
 import contextlib
 import csv
+import gzip
 import os
+import re
 import shutil
 import sys
 import tempfile
 import threading
 import time
 import traceback
+import zlib
 from dataclasses import dataclass
 from typing import NamedTuple
 
@@ -110,6 +113,7 @@ from PyQt6.QtWidgets import (
     QCheckBox,
     QComboBox,
     QDoubleSpinBox,
+    QFileDialog,
     QFormLayout,
     QFrame,
     QHBoxLayout,
@@ -562,6 +566,216 @@ def image_plate_solved(siril, shape: tuple[int, int]) -> bool:
     return position is not None and bool(np.all(np.isfinite(position)))
 
 
+# A plate solution copied from another FITS file of the same image, for an
+# image whose own header lost it (for example a stars-only image saved
+# without a header). Siril rebuilds the plate solution from the keywords.
+
+FITS_BLOCK_BYTES = 2880
+FITS_CARD_BYTES = 80
+FITS_MAX_HEADER_BLOCKS = 2000
+FITS_FILE_FILTER = (
+    "FITS files (*.fit *.fits *.fts *.fit.gz *.fits.gz *.fts.gz *.fz);;"
+    "All files (*)"
+)
+# Header keywords that make up a plate solution: the standard WCS keywords,
+# SIP distortion terms, and Siril's plate-solved flag and image center.
+PLATE_SOLUTION_KEYWORD = re.compile(
+    r"WCSAXES|CTYPE\d|CUNIT\d|CRVAL\d|CRPIX\d|CDELT\d|CROTA\d|PC\d_\d|CD\d_\d"
+    r"|PV\d_\d+|PS\d_\d+|LONPOLE|LATPOLE|RADESYS|RADECSYS|EQUINOX|EPOCH"
+    r"|(?:A|B|AP|BP)_ORDER|(?:A|B)_DMAX|(?:A|B|AP|BP)_\d+_\d+"
+    r"|PLTSOLVD|OBJCTRA|OBJCTDEC|RA|DEC|RA_D|DEC_D"
+)
+PLATE_SOLUTION_REQUIRED = ("CTYPE1", "CTYPE2", "CRVAL1", "CRVAL2", "CRPIX1", "CRPIX2")
+
+
+class PlateSolutionError(Exception):
+    """A plate solution can't be copied; the message says why."""
+
+
+def card_keyword(card: str) -> str:
+    """The keyword of an 80-character FITS header card."""
+    return card[:8].rstrip().upper()
+
+
+def card_value(card: str) -> str | None:
+    """
+    The value of a FITS header card as text, without its comment: strings
+    unquoted, numbers and logical values as written. None for a card without
+    a value; COMMENT, HISTORY and blank-keyword cards never have one.
+    """
+    if card[8:10] != "= " or card_keyword(card) in ("COMMENT", "HISTORY", ""):
+        return None
+    text = card[10:].strip()
+    if not text.startswith("'"):
+        return text.split("/", 1)[0].strip()
+    characters: list[str] = []
+    index = 1
+    while index < len(text):
+        if text[index] == "'":
+            # A doubled quote is a quote inside the string.
+            if text[index + 1 : index + 2] != "'":
+                break
+            index += 1
+        characters.append(text[index])
+        index += 1
+    return "".join(characters).rstrip()
+
+
+def siril_header_cards(header: str) -> list[str]:
+    """
+    The cards of a header string from Siril, one per line, padded to 80
+    characters. sirilpy's string ends with Siril's C string terminator;
+    that and any other character FITS doesn't allow are dropped, since Siril
+    stops reading a header string at the first NUL.
+    """
+    cards: list[str] = []
+    for line in header.split("\n"):
+        line = "".join(character for character in line if " " <= character <= "~")
+        if line.strip():
+            cards.append(line.ljust(FITS_CARD_BYTES)[:FITS_CARD_BYTES])
+    return cards
+
+
+def header_values(cards: list[str]) -> dict[str, str]:
+    """Keyword to value text, for the first card of each keyword with a value."""
+    values: dict[str, str] = {}
+    for card in cards:
+        value = card_value(card)
+        if value is not None:
+            values.setdefault(card_keyword(card), value)
+    return values
+
+
+def _read_header_cards(handle, first_keyword: str, wrong_start: str, name: str) -> list[str]:
+    """
+    The cards of the FITS header at the reader's position, up to its END
+    card. ``wrong_start`` is the error when the header doesn't open with
+    ``first_keyword``.
+    """
+    cards: list[str] = []
+    for _block in range(FITS_MAX_HEADER_BLOCKS):
+        block = handle.read(FITS_BLOCK_BYTES)
+        if not cards and block[:8].decode("ascii", errors="replace").rstrip() != first_keyword:
+            raise PlateSolutionError(wrong_start)
+        if len(block) < FITS_BLOCK_BYTES:
+            break
+        text = block.decode("ascii", errors="replace")
+        for start in range(0, FITS_BLOCK_BYTES, FITS_CARD_BYTES):
+            card = text[start : start + FITS_CARD_BYTES]
+            if card_keyword(card) == "END":
+                return cards
+            cards.append(card)
+    raise PlateSolutionError(f"{name} has an incomplete FITS header.")
+
+
+def read_fits_image_header(path: str) -> list[str]:
+    """
+    The header cards describing the image in a FITS file, optionally
+    gzip-compressed: the primary header, or for a tile-compressed (.fz)
+    file, whose primary unit holds no image, the first extension's.
+    """
+    name = os.path.basename(path)
+    opener = gzip.open if path.lower().endswith(".gz") else open
+    try:
+        with opener(path, "rb") as handle:
+            cards = _read_header_cards(
+                handle, "SIMPLE", f"{name} isn't a FITS file.", name
+            )
+            if header_values(cards).get("NAXIS", "0") == "0":
+                # No image in the primary unit, so no data follows its header.
+                cards = _read_header_cards(
+                    handle, "XTENSION", f"{name} has no image.", name
+                )
+    except (OSError, EOFError, zlib.error) as exc:
+        raise PlateSolutionError(f"{name} couldn't be read ({exc}).") from exc
+    return cards
+
+
+def header_image_size(values: dict[str, str]) -> tuple[int, int] | None:
+    """(width, height) of the image a FITS header describes, if it says."""
+    keys = ("ZNAXIS1", "ZNAXIS2") if values.get("ZIMAGE") == "T" else ("NAXIS1", "NAXIS2")
+    try:
+        return int(values[keys[0]]), int(values[keys[1]])
+    except (KeyError, ValueError):
+        return None
+
+
+def header_rows_top_down(values: dict[str, str]) -> bool:
+    """Whether a FITS header says its image rows are stored top-down."""
+    return "TOP-DOWN" in values.get("ROWORDER", "").upper()
+
+
+def restore_image_header(siril, header: str) -> bool:
+    """Give the image loaded in Siril ``header`` again. Whether Siril took it."""
+    try:
+        with siril.image_lock():
+            siril.set_image_metadata_from_header_string(header)
+    except Exception:
+        return False
+    return True
+
+
+def copy_plate_solution(siril, path: str, shape: tuple[int, int]) -> str:
+    """
+    Copy the plate solution in the FITS file ``path`` into the header of the
+    image loaded in Siril, whose array is ``shape`` (rows, columns). Returns
+    the image's previous header, for restore_image_header.
+
+    The file must be plate-solved and hold an image of the same size and row
+    order, such as the loaded image's original or its starless version. The
+    image keeps its other keywords; any plate-solution keywords it had are
+    replaced.
+    """
+    name = os.path.basename(path)
+    cards = read_fits_image_header(path)
+    values = header_values(cards)
+    height, width = shape
+    size = header_image_size(values)
+    if size is None:
+        raise PlateSolutionError(f"{name} has no image.")
+    if size != (width, height):
+        raise PlateSolutionError(
+            f"{name} is {size[0]} × {size[1]} px, but the image is {width} × "
+            f"{height} px. Use a file with the same size and crop, such as the "
+            "original image or its starless version."
+        )
+    if any(keyword not in values for keyword in PLATE_SOLUTION_REQUIRED):
+        raise PlateSolutionError(f"{name} isn't plate-solved.")
+
+    try:
+        previous = siril.get_image_fits_header()
+    except Exception as exc:
+        raise PlateSolutionError(
+            f"Siril didn't provide the image's FITS header ({exc})."
+        ) from exc
+    if not previous:
+        raise PlateSolutionError("Siril didn't provide the image's FITS header.")
+    image_cards = siril_header_cards(previous)
+    if header_rows_top_down(header_values(image_cards)) != header_rows_top_down(values):
+        raise PlateSolutionError(
+            f"{name} stores its image rows in the opposite order to the image, "
+            "so its plate solution doesn't apply."
+        )
+
+    kept = [
+        card
+        for card in image_cards
+        if card_keyword(card) != "END"
+        and not PLATE_SOLUTION_KEYWORD.fullmatch(card_keyword(card))
+    ]
+    solution = [card for card in cards if PLATE_SOLUTION_KEYWORD.fullmatch(card_keyword(card))]
+    header = "\n".join(kept + solution + ["END".ljust(FITS_CARD_BYTES)])
+    try:
+        with siril.image_lock():
+            siril.set_image_metadata_from_header_string(header)
+    except Exception as exc:
+        raise PlateSolutionError(f"Siril didn't accept the plate solution ({exc}).") from exc
+    if not image_plate_solved(siril, shape):
+        restore_image_header(siril, previous)
+        raise PlateSolutionError(f"Siril didn't load the plate solution from {name}.")
+    return previous
+
+
 def read_catalog_csv(path: str) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
     """
     Right ascension and declination (degrees) and magnitude of each star in
@@ -824,9 +1038,10 @@ def measure_catalog_star(
 
 def catalog_rows(
     rgb: np.ndarray, x: np.ndarray, y: np.ndarray, magnitudes: np.ndarray
-) -> np.ndarray:
+) -> tuple[np.ndarray, bool]:
     """
-    Image rows of catalog stars from radec2pix's y.
+    Image rows of catalog stars from radec2pix's y, and whether they come
+    from the vertically flipped frame.
 
     radec2pix measures y from the top of the image as Siril displays it,
     with pixel centers at .5, which matches this script's top-down rows for
@@ -839,7 +1054,7 @@ def catalog_rows(
     frames = (y - 0.5, height - y - 0.5)
     brightest = np.argsort(magnitudes, kind="stable")[:FRAME_CHECK_STARS]
     if brightest.size < FRAME_CHECK_MIN_STARS:
-        return frames[0]
+        return frames[0], False
     shares = []
     for rows in frames:
         hits = 0
@@ -851,9 +1066,9 @@ def catalog_rows(
             )
         shares.append(hits / brightest.size)
     if shares[0] >= FRAME_CHECK_HIT_SHARE and shares[0] >= shares[1]:
-        return frames[0]
+        return frames[0], False
     if shares[1] >= FRAME_CHECK_HIT_SHARE:
-        return frames[1]
+        return frames[1], True
     raise CatalogUnavailable(
         "The catalog stars don't line up with the stars in the image. If the "
         "image was cropped, rotated or resized after plate solving, solve it "
@@ -885,7 +1100,9 @@ class CatalogStars:
         self.shape = rgb.shape[:2]
         x = np.asarray(x, dtype=np.float64)
         magnitudes = np.asarray(magnitudes, dtype=np.float64)
-        rows = catalog_rows(rgb, x, np.asarray(y, dtype=np.float64), magnitudes)
+        rows, self.flipped = catalog_rows(
+            rgb, x, np.asarray(y, dtype=np.float64), magnitudes
+        )
         columns = x - 0.5
 
         order = np.argsort(magnitudes, kind="stable")
@@ -1786,6 +2003,8 @@ class SpikeWorker(QThread):
     selection_counted = pyqtSignal(int, int)
     # Catalog brightness can't be used; the message says why.
     catalog_unavailable = pyqtSignal(str)
+    # Catalog stars loaded; whether they line up only in the flipped frame.
+    catalog_loaded = pyqtSignal(bool)
 
     def __init__(self, full_rgb: np.ndarray, siril, parent=None):
         super().__init__(parent)
@@ -1803,6 +2022,7 @@ class SpikeWorker(QThread):
         if stars is None:
             if star_source == "catalog":
                 stars = self._load_catalog_stars()
+                self.catalog_loaded.emit(stars.flipped)
             else:
                 self.status_changed.emit(
                     "Detecting stars on the full-resolution image…"
@@ -1813,6 +2033,12 @@ class SpikeWorker(QThread):
                     self.status_changed.emit("")
             self._star_sources[star_source] = stars
         return stars
+
+    def forget_catalog(self) -> None:
+        """Load the catalog stars again when next used: the plate solution changed."""
+        with self._condition:
+            self._star_sources.pop("catalog", None)
+            self._catalog_error = None
 
     def _load_catalog_stars(self) -> CatalogStars:
         """Catalog stars. A failure is kept, so later jobs fail at once."""
@@ -2834,12 +3060,17 @@ class SpikeGeneratorWindow(QMainWindow):
             )
         # Catalog brightness needs a plate solution: None while it can be
         # used, otherwise the reason it can't.
+        self.plate_solved = image_plate_solved(self.siril, self.base_full.shape[:2])
         self.catalog_unavailable_reason: str | None = (
-            None
-            if image_plate_solved(self.siril, self.base_full.shape[:2])
-            else "The image isn't plate-solved. Plate-solve it in Siril to "
-            "choose stars by catalog brightness."
+            None if self.plate_solved else self.UNSOLVED_REASON
         )
+        # A plate solution copied from another file is kept only once the
+        # catalog stars line up with it: (the image's previous header, the
+        # file name) until then.
+        self.pending_plate_solution: tuple[str, str] | None = None
+        # Shown in the status bar once the next preview is done, which clears
+        # earlier messages.
+        self.status_after_preview: str | None = None
         # The star source the user chose, which is saved. Size in image is
         # shown in its place while Catalog brightness can't be used.
         self.preferred_star_source = DEFAULT_SETTINGS["star_source"]
@@ -2875,6 +3106,7 @@ class SpikeGeneratorWindow(QMainWindow):
         self.worker.status_changed.connect(self.on_worker_status)
         self.worker.selection_counted.connect(self.on_selection_counted)
         self.worker.catalog_unavailable.connect(self.on_catalog_unavailable)
+        self.worker.catalog_loaded.connect(self.on_catalog_loaded)
         self.worker.preview_done.connect(self.on_preview_done)
         self.worker.preview_failed.connect(self.on_preview_failed)
         self.worker.push_done.connect(self.on_push_done)
@@ -2938,6 +3170,13 @@ class SpikeGeneratorWindow(QMainWindow):
         self.star_source_note = QLabel()
         self.star_source_note.setWordWrap(True)
         self.star_source_note.setStyleSheet("QLabel { color: #d29922; }")
+        self.copy_solution_button = QPushButton("Copy plate solution…")
+        self.copy_solution_button.setToolTip(
+            "Copy the plate solution from a FITS file of the same image, such "
+            "as the original or its starless version, into the image in Siril. "
+            "The file must have the same size and crop. The copy is kept only "
+            "if the catalog stars line up with the image's stars."
+        )
         self.magnitude_limit_control = NumericControl(
             *MAGNITUDE_LIMIT_RANGE, 0.1, defaults["magnitude_limit"], 1, " mag"
         )
@@ -3137,6 +3376,7 @@ class SpikeGeneratorWindow(QMainWindow):
             "diameter. Needs a stars-only image.",
         )
         selection_form.addRow(self.star_source_note)
+        selection_form.addRow(self.copy_solution_button)
         self.add_form_row(
             selection_form,
             "Magnitude limit",
@@ -3353,6 +3593,7 @@ class SpikeGeneratorWindow(QMainWindow):
         )
         # Only a choice the user makes changes the saved star source.
         self.star_source_combo.activated.connect(self.on_star_source_chosen)
+        self.copy_solution_button.clicked.connect(self.on_copy_plate_solution)
 
         self.viewer.stroke_committed_callback = self.on_mask_stroke
         self.viewer.stroke_withdrawn_callback = self.undo_mask_edit
@@ -3411,6 +3652,10 @@ class SpikeGeneratorWindow(QMainWindow):
     def closeEvent(self, event) -> None:
         QApplication.instance().removeEventFilter(self)
         self.worker.stop()
+        if self.pending_plate_solution is not None:
+            self.restore_previous_header(
+                "The window closed before the catalog stars were checked."
+            )
         super().closeEvent(event)
 
     def eventFilter(self, watched, event) -> bool:
@@ -3474,6 +3719,11 @@ class SpikeGeneratorWindow(QMainWindow):
 
     # ----- star source -----------------------------------------------------------
 
+    UNSOLVED_REASON = (
+        "The image isn't plate-solved. Plate-solve it in Siril, or copy the "
+        "plate solution from another file of the same image."
+    )
+
     INPUT_NOTES = {
         "catalog": "Use a stretched (non-linear), plate-solved image.",
         "image": "Use a stretched (non-linear) stars-only image.",
@@ -3523,14 +3773,88 @@ class SpikeGeneratorWindow(QMainWindow):
         self.star_source_note.setText(note)
         self.star_source_note.setToolTip(note)
         self.star_source_note.setVisible(reason is not None)
+        self.selection_form.setRowVisible(
+            self.copy_solution_button, not self.plate_solved
+        )
         self.show_star_source(self.preferred_star_source)
 
     def on_star_source_chosen(self, _index: int) -> None:
         self.preferred_star_source = self.star_source()
 
     def on_catalog_unavailable(self, reason: str) -> None:
+        if self.pending_plate_solution is not None:
+            self.remove_copied_plate_solution(reason)
+            return
         self.catalog_unavailable_reason = reason
         self.siril.log(f"{APP_TITLE}: Catalog brightness is unavailable. {reason}")
+        self.update_catalog_availability()
+
+    def on_copy_plate_solution(self) -> None:
+        folder = ""
+        with contextlib.suppress(Exception):
+            folder = self.siril.get_siril_wd() or ""
+        path, _file_filter = QFileDialog.getOpenFileName(
+            self, "Copy plate solution from", folder, FITS_FILE_FILTER
+        )
+        if path:
+            self.copy_plate_solution_from(path)
+
+    def copy_plate_solution_from(self, path: str) -> None:
+        """
+        Copy the plate solution in the FITS file ``path`` into the image in
+        Siril and switch to Catalog brightness, whose star loading checks it.
+        """
+        try:
+            previous = copy_plate_solution(self.siril, path, self.base_full.shape[:2])
+        except PlateSolutionError as exc:
+            QMessageBox.warning(
+                self, APP_TITLE, f"Could not copy the plate solution:\n\n{exc}"
+            )
+            return
+        name = os.path.basename(path)
+        self.pending_plate_solution = (previous, name)
+        self.plate_solved = True
+        self.worker.forget_catalog()
+        self.catalog_unavailable_reason = None
+        self.preferred_star_source = "catalog"
+        self.update_catalog_availability()
+        self.statusBar().showMessage(f"Checking the plate solution from {name}…")
+        self.schedule_preview()
+
+    def on_catalog_loaded(self, flipped: bool) -> None:
+        """Keep a copied plate solution once the catalog stars line up with it."""
+        if self.pending_plate_solution is None:
+            return
+        if flipped:
+            self.remove_copied_plate_solution(
+                "The catalog stars line up only with the image flipped vertically."
+            )
+            return
+        _previous, name = self.pending_plate_solution
+        self.pending_plate_solution = None
+        self.siril.log(f"{APP_TITLE}: copied the plate solution from {name}.")
+        self.status_after_preview = f"Plate solution copied from {name}."
+
+    def restore_previous_header(self, reason: str) -> tuple[str, bool]:
+        """
+        Give the image in Siril its header from before the plate solution was
+        copied, and log it with ``reason``. The message and whether Siril
+        took the header.
+        """
+        previous, name = self.pending_plate_solution
+        self.pending_plate_solution = None
+        restored = restore_image_header(self.siril, previous)
+        outcome = "was removed" if restored else "couldn't be removed"
+        message = f"The plate solution copied from {name} {outcome}. {reason}"
+        self.siril.log(f"{APP_TITLE}: {message}")
+        return message, restored
+
+    def remove_copied_plate_solution(self, reason: str) -> None:
+        """Remove a copied plate solution the catalog stars don't line up with."""
+        message, restored = self.restore_previous_header(reason)
+        self.worker.forget_catalog()
+        self.plate_solved = not restored
+        self.catalog_unavailable_reason = message
         self.update_catalog_availability()
 
     def on_selection_counted(self, job_id: int, count: int) -> None:
@@ -3836,6 +4160,9 @@ class SpikeGeneratorWindow(QMainWindow):
         if job_id != self._preview_job_id:
             return
         self.statusBar().clearMessage()
+        if self.status_after_preview is not None:
+            self.statusBar().showMessage(self.status_after_preview, 8000)
+            self.status_after_preview = None
 
         shown = result
         if self.highlight_checkbox.isChecked():

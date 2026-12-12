@@ -143,6 +143,31 @@ In the **Star selection** section:
 
 Saved settings: `star_source`, `magnitude_limit`, `magnitude_fade`.
 
+## Plate solution from another file
+
+Some star-removal tools save the stars-only image without a FITS header, so it
+loses the plate solution its source image had. Siril's StarXTerminator script
+writes the stars image with no header; the starless image keeps it because it
+replaces the loaded image's pixels.
+
+- While the image isn't plate-solved, **Copy plate solution…** shows below the
+  reason. It reads the header of a FITS file (plain, gzip, or tile-compressed
+  `.fz`), which must be plate-solved and match the image's size and row order.
+- The image's own header, from `get_image_fits_header()`, keeps all its other
+  keywords; its plate-solution keywords (WCS, SIP terms, `PLTSOLVD`, and
+  Siril's image-center keywords) are replaced by the file's. sirilpy's header
+  string ends with Siril's C string terminator, which is dropped: Siril reads
+  a header string sent back only up to its first NUL, so cards after it would
+  be ignored. The result goes
+  back with `set_image_metadata_from_header_string()`, from which Siril
+  rebuilds the plate solution (`read_fits_header` → `load_WCS_from_fits`).
+- The window then switches to Catalog brightness. The copy is kept only when
+  the catalog stars load and line up in the image's own frame. If loading
+  fails, the stars line up only in the flipped frame, or the window closes
+  before the check, the image's previous header is restored and the reason
+  shown and logged.
+- The result sent to Siril keeps the copied plate solution.
+
 ## Phase 2, if wanted after using phase 1
 
 - Spike color from the catalog temperature (`teff`) for stars whose saturated
@@ -178,3 +203,6 @@ Saved settings: `star_source`, `magnitude_limit`, `magnitude_fade`.
   the processed IC 1396 image, without markers or annotation tags on Siril's
   display.
 - `show -clear` removes the markers of a direct conesearch.
+- Copy plate solution gave the stars image saved by Siril's StarXTerminator
+  script the plate solution of its starless image, and Catalog brightness
+  then worked on it.
