@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Star Spike Generator for Siril 1.4.x
+Telescope Spikes for Siril 1.4.x
 ====================================
 
 Adds diffraction spikes to the stars of a stretched image, with a live
@@ -134,7 +134,7 @@ from PyQt6.QtWidgets import (
 )
 
 
-APP_TITLE = "Star Spike Generator"
+APP_TITLE = "Telescope Spikes"
 APP_VERSION = "1.1.0"
 APP_AUTHOR = "Damien Stuart"
 PREVIEW_MAX = 2400
@@ -201,9 +201,12 @@ DEFAULT_SETTINGS = {
     "show_mask_overlay": False,
 }
 # The last-used settings are saved in an INI file in the user's configuration
-# folder: ~/.config/StarSpikeGenerator/settings.ini on macOS and Linux,
-# %APPDATA%\StarSpikeGenerator\settings.ini on Windows.
-SETTINGS_ORGANIZATION = "StarSpikeGenerator"
+# folder: ~/.config/TelescopeSpikes/settings.ini on macOS and Linux,
+# %APPDATA%\TelescopeSpikes\settings.ini on Windows.
+SETTINGS_ORGANIZATION = "TelescopeSpikes"
+# Folder of settings saved under the script's previous name, Star Spike
+# Generator. They are copied into the settings file when it doesn't exist.
+PREVIOUS_SETTINGS_ORGANIZATION = "StarSpikeGenerator"
 SETTINGS_APPLICATION = "settings"
 
 
@@ -2078,13 +2081,28 @@ def rasterize_mask(
 
 
 def settings_store() -> QSettings:
-    """The INI file holding the last-used settings."""
-    return QSettings(
+    """
+    The INI file holding the last-used settings. When it doesn't exist yet,
+    settings saved under the previous name are copied into it.
+    """
+    store = QSettings(
         QSettings.Format.IniFormat,
         QSettings.Scope.UserScope,
         SETTINGS_ORGANIZATION,
         SETTINGS_APPLICATION,
     )
+    if not os.path.exists(store.fileName()):
+        previous = QSettings(
+            QSettings.Format.IniFormat,
+            QSettings.Scope.UserScope,
+            PREVIOUS_SETTINGS_ORGANIZATION,
+            SETTINGS_APPLICATION,
+        )
+        if os.path.exists(previous.fileName()):
+            for key in previous.allKeys():
+                store.setValue(key, previous.value(key))
+            store.sync()
+    return store
 
 
 def load_settings(store: QSettings) -> dict:
@@ -3267,7 +3285,7 @@ class ZoomPreview(QWidget):
             painter.drawEllipse(self._hover, radius, radius)
 
 
-class SpikeGeneratorWindow(QMainWindow):
+class TelescopeSpikesWindow(QMainWindow):
     """Main window: controls on the left, preview on the right."""
 
     HIGHLIGHT_OPACITY = 0.85
@@ -4562,7 +4580,7 @@ def main() -> int:
         if app is None:
             app = QApplication(sys.argv)
 
-        window = SpikeGeneratorWindow(siril)
+        window = TelescopeSpikesWindow(siril)
         window.show()
         window.raise_()
         window.activateWindow()

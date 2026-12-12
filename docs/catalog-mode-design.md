@@ -19,8 +19,8 @@ image (7692 × 4347 px, 1.12″/px, stretched, bottom-up FITS):
   catalog in about 0.1 s, offline. CSV columns: `ra, dec, pmra, pmdec, mag,
   teff, source_id` (decimal degrees, G magnitude, temperature in K).
 - `radec2pix(ra, dec)` returns x, y measured from the top-left corner of the
-  image as Siril displays it, with pixel centers at .5. In Star Spike
-  Generator's top-down array: `row = y - 0.5`, `col = x - 0.5`.
+  image as Siril displays it, with pixel centers at .5. In the script's
+  top-down array: `row = y - 0.5`, `col = x - 0.5`.
 - After that half-pixel shift, catalog positions are a median 0.25 px from the
   measured star cores (95% within 0.79 px). No correction against the image is
   needed.
