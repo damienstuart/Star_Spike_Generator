@@ -1,7 +1,7 @@
 """
 Shared test support.
 
-Loads Star_Spike_Generator.py outside Siril with a stub ``sirilpy`` module
+Loads Telescope_Spikes.py outside Siril with a stub ``sirilpy`` module
 (the real one exists only inside Siril), and provides synthetic star fields,
 fake Siril connections (with and without a plate solution and star
 catalog), and a driver that operates the window with simulated mouse and
@@ -26,7 +26,7 @@ import numpy as np
 # Render offscreen so the tests run without a display. Set before Qt loads.
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
-SCRIPT_PATH = Path(__file__).resolve().parent.parent / "Star_Spike_Generator.py"
+SCRIPT_PATH = Path(__file__).resolve().parent.parent / "Telescope_Spikes.py"
 
 
 def load_script() -> types.ModuleType:
@@ -35,14 +35,14 @@ def load_script() -> types.ModuleType:
     stub.ensure_installed = lambda *args, **kwargs: None
     stub.SirilInterface = object
     sys.modules["sirilpy"] = stub
-    spec = importlib.util.spec_from_file_location("star_spike_generator", SCRIPT_PATH)
+    spec = importlib.util.spec_from_file_location("telescope_spikes", SCRIPT_PATH)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module
     spec.loader.exec_module(module)
     return module
 
 
-ssg = load_script()
+tsp = load_script()
 
 from PyQt6.QtCore import QEvent, QPoint, QPointF, Qt  # noqa: E402
 from PyQt6.QtGui import QImage, QKeyEvent  # noqa: E402
@@ -260,7 +260,7 @@ class SolvedFakeSiril(FakeSiril):
         ]
         if self.header_ignored:
             return True
-        values = ssg.header_values(self.header_cards)
+        values = tsp.header_values(self.header_cards)
         self.solved = "CTYPE1" in values
         if self.solved:
             self.ra_center = float(values["CRVAL1"])
@@ -439,7 +439,7 @@ def line(start, end, steps: int = 25) -> list[tuple[float, float]]:
 
 
 class WindowDriver:
-    """Operates a SpikeGeneratorWindow the way a user would."""
+    """Operates a TelescopeSpikesWindow the way a user would."""
 
     def __init__(self, app: QApplication, window, siril: FakeSiril, scene: np.ndarray):
         self.app = app

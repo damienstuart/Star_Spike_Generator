@@ -1,4 +1,4 @@
-"""Pytest fixtures for the Star Spike Generator tests."""
+"""Pytest fixtures for the Telescope Spikes tests."""
 
 from __future__ import annotations
 
@@ -13,7 +13,7 @@ from support import (
     SolvedFakeSiril,
     WindowDriver,
     catalog_starfield,
-    ssg,
+    tsp,
     starfield,
 )
 
@@ -37,7 +37,7 @@ def messages(monkeypatch) -> list[tuple[str, str]]:
         return show
 
     monkeypatch.setattr(
-        ssg,
+        tsp,
         "QMessageBox",
         types.SimpleNamespace(
             information=recorder("information"),
@@ -66,7 +66,7 @@ def settings_folder(tmp_path):
 @pytest.fixture
 def open_window(qapp, messages, tmp_path):
     """
-    Factory that opens a shown SpikeGeneratorWindow on a synthetic star field
+    Factory that opens a shown TelescopeSpikesWindow on a synthetic star field
     of the given (rows, columns) size and waits for its first preview. Every
     window still open at the end of the test is closed.
 
@@ -90,7 +90,7 @@ def open_window(qapp, messages, tmp_path):
             siril = SolvedFakeSiril(
                 np.ascontiguousarray(np.flipud(scene)), stars, workdir, **catalog
             )
-        window = ssg.SpikeGeneratorWindow(siril)
+        window = tsp.TelescopeSpikesWindow(siril)
         window.resize(1400, 950)
         window.show()
         window.activateWindow()

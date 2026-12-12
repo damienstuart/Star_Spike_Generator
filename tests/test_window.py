@@ -1,4 +1,4 @@
-"""End-to-end tests of the Star Spike Generator window, driven offscreen."""
+"""End-to-end tests of the Telescope Spikes window, driven offscreen."""
 
 from __future__ import annotations
 
@@ -17,7 +17,7 @@ from PyQt6.QtWidgets import (
     QWidget,
 )
 
-from support import LARGE_SCENE, SMALL_SCENE, line, qimage_rgb, ssg
+from support import LARGE_SCENE, SMALL_SCENE, line, qimage_rgb, tsp
 
 # Run a test with the preview at full size and at 3/4 size.
 BOTH_PREVIEW_SCALES = pytest.mark.parametrize(
@@ -130,9 +130,9 @@ def test_wrap_tooltip_keeps_line_breaks():
         "First paragraph, long enough that it has to wrap onto a second line "
         "at sixty characters.\n\nList:\n- one\n- two"
     )
-    wrapped = ssg.wrap_tooltip(text)
+    wrapped = tsp.wrap_tooltip(text)
     lines = wrapped.split("\n")
-    assert all(len(line) <= ssg.TOOLTIP_WRAP_CHARACTERS for line in lines)
+    assert all(len(line) <= tsp.TOOLTIP_WRAP_CHARACTERS for line in lines)
     assert lines[-4:] == ["", "List:", "- one", "- two"]
     assert " ".join(wrapped.split()) == " ".join(text.split())
 
@@ -140,8 +140,8 @@ def test_wrap_tooltip_keeps_line_breaks():
 def test_every_tooltip_wraps_within_the_line_length(driver):
     long_lines = []
     for widget in driver.window.findChildren(QWidget):
-        for tooltip_line in ssg.wrap_tooltip(widget.toolTip()).split("\n"):
-            if len(tooltip_line) > ssg.TOOLTIP_WRAP_CHARACTERS:
+        for tooltip_line in tsp.wrap_tooltip(widget.toolTip()).split("\n"):
+            if len(tooltip_line) > tsp.TOOLTIP_WRAP_CHARACTERS:
                 long_lines.append(tooltip_line)
     assert not long_lines
 
@@ -166,14 +166,14 @@ def test_tooltips_are_shown_wrapped(driver):
         window.spike_pattern_combo,
         window.copy_solution_button,
     ):
-        assert show_tooltip(driver, widget) == ssg.wrap_tooltip(widget.toolTip())
+        assert show_tooltip(driver, widget) == tsp.wrap_tooltip(widget.toolTip())
     assert show_tooltip(driver, window.push_button) == ""
 
 
 def test_slider_reset_values_stay_with_their_units():
-    control = ssg.NumericControl(0.0, 600.0, 1.0, 400.0, 0, " px")
+    control = tsp.NumericControl(0.0, 600.0, 1.0, 400.0, 0, " px")
     control.setToolTip("Spike length " + "in full-resolution pixels " * 3)
-    wrapped = ssg.wrap_tooltip(control.slider.toolTip())
+    wrapped = tsp.wrap_tooltip(control.slider.toolTip())
     assert "400\u00a0px." in wrapped
 
 
@@ -213,7 +213,7 @@ def test_double_click_resets_a_slider_to_its_default_before_any_save(driver):
     window = driver.window
     window.length_control.setValue(250.0)
     double_click_slider(driver, window.length_control)
-    assert window.length_control.value() == ssg.DEFAULT_SETTINGS["length"]
+    assert window.length_control.value() == tsp.DEFAULT_SETTINGS["length"]
 
 
 def test_control_panel_fits_the_expanded_mask_section(driver):
@@ -250,15 +250,15 @@ CHANGED_SETTINGS = {
 
 
 def test_changed_settings_differ_from_every_default():
-    assert CHANGED_SETTINGS.keys() == ssg.DEFAULT_SETTINGS.keys()
+    assert CHANGED_SETTINGS.keys() == tsp.DEFAULT_SETTINGS.keys()
     for key, value in CHANGED_SETTINGS.items():
-        assert value != ssg.DEFAULT_SETTINGS[key], key
+        assert value != tsp.DEFAULT_SETTINGS[key], key
 
 
 def test_first_window_opens_with_the_defaults(driver):
     window = driver.window
-    assert window.current_settings() == ssg.DEFAULT_SETTINGS
-    assert window.saved_settings == ssg.DEFAULT_SETTINGS
+    assert window.current_settings() == tsp.DEFAULT_SETTINGS
+    assert window.saved_settings == tsp.DEFAULT_SETTINGS
     assert window.alternate_length_control.value() == 60.0
     assert window.width_control.value() == 3.0
     assert window.strength_control.value() == 0.75
@@ -280,13 +280,13 @@ def test_saved_settings_open_in_the_next_window(open_window, monkeypatch):
     first.window.close()
 
     preview_sizes = []
-    resize_preview = ssg.resize_preview
+    resize_preview = tsp.resize_preview
 
-    def counting_resize_preview(rgb, max_side=ssg.PREVIEW_MAX):
+    def counting_resize_preview(rgb, max_side=tsp.PREVIEW_MAX):
         preview_sizes.append(max_side)
         return resize_preview(rgb, max_side)
 
-    monkeypatch.setattr(ssg, "resize_preview", counting_resize_preview)
+    monkeypatch.setattr(tsp, "resize_preview", counting_resize_preview)
     second = open_window(LARGE_SCENE)
     window = second.window
     assert window.current_settings() == CHANGED_SETTINGS
@@ -342,7 +342,7 @@ def test_saving_changes_what_a_double_click_restores(driver):
 
 
 def test_saved_values_outside_a_slider_range_reset_to_its_limit(settings_folder, open_window):
-    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path = settings_folder / "TelescopeSpikes" / "settings.ini"
     path.parent.mkdir(parents=True)
     path.write_text("[General]\nlength=5000\n")
     driver = open_window()
@@ -357,12 +357,12 @@ def test_every_saved_slider_setting_has_a_reset_value(driver):
     window = driver.window
     sliders = {
         key
-        for key, default in ssg.DEFAULT_SETTINGS.items()
+        for key, default in tsp.DEFAULT_SETTINGS.items()
         if isinstance(default, float)
     }
     assert set(window.numeric_setting_controls()) == sliders
     assert all(
-        isinstance(control, ssg.NumericControl)
+        isinstance(control, tsp.NumericControl)
         for control in window.numeric_setting_controls().values()
     )
 
@@ -372,18 +372,51 @@ def test_closing_without_saving_saves_nothing(open_window, settings_folder):
     first.window.apply_settings(CHANGED_SETTINGS)
     first.process_events()
     first.window.close()
-    assert not (settings_folder / "StarSpikeGenerator" / "settings.ini").exists()
-    assert open_window().window.current_settings() == ssg.DEFAULT_SETTINGS
+    assert not (settings_folder / "TelescopeSpikes" / "settings.ini").exists()
+    assert open_window().window.current_settings() == tsp.DEFAULT_SETTINGS
 
 
 def test_settings_file_location(settings_folder):
-    store = ssg.settings_store()
-    expected = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    store = tsp.settings_store()
+    expected = settings_folder / "TelescopeSpikes" / "settings.ini"
     assert store.fileName() == str(expected)
 
 
-def test_unusable_saved_values_use_the_defaults(settings_folder, open_window):
+def write_previous_settings(settings_folder, text: str):
     path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path.parent.mkdir(parents=True)
+    path.write_text(text)
+    return path
+
+
+def test_settings_saved_under_the_previous_name_are_copied(settings_folder, open_window):
+    previous = write_previous_settings(
+        settings_folder, "[General]\nlength=250\nspike_count=8\nwidth=1.5\n"
+    )
+    before = previous.read_text()
+    window = open_window().window
+    assert window.length_control.value() == 250.0
+    assert window.width_control.value() == 1.5
+    assert window.spike_pattern() == "8"
+    assert (settings_folder / "TelescopeSpikes" / "settings.ini").exists()
+    assert previous.read_text() == before  # the old file is left as it was
+
+
+def test_existing_settings_win_over_the_previous_name(settings_folder):
+    write_previous_settings(settings_folder, "[General]\nlength=250\n")
+    current = settings_folder / "TelescopeSpikes" / "settings.ini"
+    current.parent.mkdir(parents=True)
+    current.write_text("[General]\nlength=320\n")
+    assert tsp.load_settings(tsp.settings_store())["length"] == 320.0
+
+
+def test_without_any_saved_settings_nothing_is_written(settings_folder):
+    tsp.settings_store()
+    assert not (settings_folder / "TelescopeSpikes").exists()
+
+
+def test_unusable_saved_values_use_the_defaults(settings_folder, open_window):
+    path = settings_folder / "TelescopeSpikes" / "settings.ini"
     path.parent.mkdir(parents=True)
     path.write_text(
         "[General]\n"
@@ -398,9 +431,9 @@ def test_unusable_saved_values_use_the_defaults(settings_folder, open_window):
         "length=5000\n"
     )
     expected = dict(
-        ssg.DEFAULT_SETTINGS, highlight=True, strength=1.25, length=5000.0
+        tsp.DEFAULT_SETTINGS, highlight=True, strength=1.25, length=5000.0
     )
-    assert ssg.load_settings(ssg.settings_store()) == expected
+    assert tsp.load_settings(tsp.settings_store()) == expected
     # Values outside a control's range are clamped by the control.
     window = open_window().window
     assert window.length_control.value() == 600.0
@@ -409,26 +442,26 @@ def test_unusable_saved_values_use_the_defaults(settings_folder, open_window):
 
 @pytest.mark.parametrize("count", ["4", "6", "8"])
 def test_settings_with_a_spike_count_open_with_that_pattern(settings_folder, count):
-    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path = settings_folder / "TelescopeSpikes" / "settings.ini"
     path.parent.mkdir(parents=True)
     path.write_text(f"[General]\nspike_count={count}\nalternate_length=45\n")
-    settings = ssg.load_settings(ssg.settings_store())
+    settings = tsp.load_settings(tsp.settings_store())
     assert settings["spike_pattern"] == count
     assert settings["alternate_length"] == 45.0
 
 
 def test_a_saved_pattern_wins_over_an_old_spike_count(settings_folder):
-    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path = settings_folder / "TelescopeSpikes" / "settings.ini"
     path.parent.mkdir(parents=True)
     path.write_text("[General]\nspike_count=8\nspike_pattern=roman\n")
-    assert ssg.load_settings(ssg.settings_store())["spike_pattern"] == "roman"
+    assert tsp.load_settings(tsp.settings_store())["spike_pattern"] == "roman"
 
 
 def test_an_unknown_old_spike_count_uses_the_default_pattern(settings_folder):
-    path = settings_folder / "StarSpikeGenerator" / "settings.ini"
+    path = settings_folder / "TelescopeSpikes" / "settings.ini"
     path.parent.mkdir(parents=True)
     path.write_text("[General]\nspike_count=5\n")
-    assert ssg.load_settings(ssg.settings_store())["spike_pattern"] == "4"
+    assert tsp.load_settings(tsp.settings_store())["spike_pattern"] == "4"
 
 
 def test_reset_to_defaults_keeps_the_painted_mask(driver):
@@ -441,7 +474,7 @@ def test_reset_to_defaults_keeps_the_painted_mask(driver):
     window.show_original_button.setChecked(True)
     window.reset_button.click()
     driver.process_events()
-    assert window.current_settings() == ssg.DEFAULT_SETTINGS
+    assert window.current_settings() == tsp.DEFAULT_SETTINGS
     assert not window.mask_enabled_checkbox.isChecked()
     assert not window.mask_section.is_expanded()
     assert window.viewer.tool == "pan"
@@ -450,7 +483,7 @@ def test_reset_to_defaults_keeps_the_painted_mask(driver):
 
 
 def test_reset_to_saved_restores_the_last_saved_settings(open_window):
-    ssg.save_settings(ssg.settings_store(), CHANGED_SETTINGS)
+    tsp.save_settings(tsp.settings_store(), CHANGED_SETTINGS)
     driver = open_window()
     window = driver.window
     driver.enable_mask()
@@ -459,7 +492,7 @@ def test_reset_to_saved_restores_the_last_saved_settings(open_window):
     strokes, history = driver.mask_state()
     window.reset_button.click()
     driver.process_events()
-    assert window.current_settings() == ssg.DEFAULT_SETTINGS
+    assert window.current_settings() == tsp.DEFAULT_SETTINGS
     window.reset_saved_button.click()
     driver.process_events()
     assert window.current_settings() == CHANGED_SETTINGS
@@ -473,16 +506,16 @@ def test_reset_to_saved_restores_the_last_saved_settings(open_window):
     window.reset_saved_button.click()
     driver.process_events()
     assert window.current_settings() == dict(CHANGED_SETTINGS, width=4.5)
-    assert ssg.load_settings(ssg.settings_store()) == window.current_settings()
+    assert tsp.load_settings(tsp.settings_store()) == window.current_settings()
 
 
 def test_save_failure_is_reported(driver, monkeypatch):
     window = driver.window
-    monkeypatch.setattr(ssg, "save_settings", lambda store, settings: False)
+    monkeypatch.setattr(tsp, "save_settings", lambda store, settings: False)
     window.width_control.setValue(7.0)
     window.save_settings_button.click()
     driver.process_events()
-    assert window.saved_settings == ssg.DEFAULT_SETTINGS
+    assert window.saved_settings == tsp.DEFAULT_SETTINGS
     assert window.statusBar().currentMessage().startswith("Could not save the settings")
     assert any("Could not save the settings" in entry for entry in driver.siril.logs)
 
@@ -521,7 +554,7 @@ def test_shortcut_hint_is_readable_in_light_and_dark_themes(
         driver.process_events()
         hint = driver.window.shortcut_hint.palette().color(QPalette.ColorRole.WindowText)
         background = QColor(*window_rgb)
-        text = ssg.secondary_text_color(themed)
+        text = tsp.secondary_text_color(themed)
         assert hint == text
         ratio = contrast_ratio(hint, background)
         # Readable, yet dimmer than the main text.
@@ -1315,8 +1348,8 @@ def test_push_does_not_save_the_settings(driver, settings_folder):
     window = driver.window
     window.width_control.setValue(1.5)
     push(driver)
-    assert not (settings_folder / "StarSpikeGenerator" / "settings.ini").exists()
-    assert window.saved_settings == ssg.DEFAULT_SETTINGS
+    assert not (settings_folder / "TelescopeSpikes" / "settings.ini").exists()
+    assert window.saved_settings == tsp.DEFAULT_SETTINGS
 
 
 def test_push_with_the_mask_off_adds_spikes_everywhere(driver):

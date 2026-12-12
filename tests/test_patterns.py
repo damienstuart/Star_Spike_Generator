@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from support import ssg, starfield
+from support import tsp, starfield
 
 CANVAS = 801
 CENTER = 400.0
@@ -28,13 +28,13 @@ def star_spikes(
     """Spike layer for one fully selected star."""
     row, column = position
     emitter = (row, column, LEVEL, np.full(3, LEVEL, np.float32), 1.0, 1.0)
-    return ssg.draw_point_emitter_spikes(
+    return tsp.draw_point_emitter_spikes(
         (canvas, canvas, channels),
         [emitter],
         length,
         width,
         angle,
-        arms=ssg.spike_pattern_arms(pattern, secondary_length_ratio),
+        arms=tsp.spike_pattern_arms(pattern, secondary_length_ratio),
         render_scale=render_scale,
         fringes=fringes,
         fringe_spacing=fringe_spacing,
@@ -58,18 +58,18 @@ def reach(values: np.ndarray, distances: np.ndarray) -> float:
 
 
 def test_every_offered_pattern_has_arms():
-    for key, _label in ssg.SPIKE_PATTERNS:
-        arms = ssg.spike_pattern_arms(key, 0.5)
+    for key, _label in tsp.SPIKE_PATTERNS:
+        arms = tsp.spike_pattern_arms(key, 0.5)
         assert arms.directions.size == arms.length_ratios.size > 0
 
 
 def test_unknown_patterns_are_refused():
     with pytest.raises(ValueError):
-        ssg.spike_pattern_arms("hexagon")
+        tsp.spike_pattern_arms("hexagon")
 
 
 def test_jwst_arms():
-    arms = ssg.spike_pattern_arms("jwst", 0.4)
+    arms = tsp.spike_pattern_arms("jwst", 0.4)
     degrees = np.rad2deg(arms.directions)
     main = degrees[arms.length_ratios == 1.0]
     short = degrees[arms.length_ratios == 0.4]
@@ -78,7 +78,7 @@ def test_jwst_arms():
 
 
 def test_roman_arms_come_in_pairs_25_degrees_apart():
-    arms = ssg.spike_pattern_arms("roman", 0.4)
+    arms = tsp.spike_pattern_arms("roman", 0.4)
     degrees = np.sort(np.rad2deg(arms.directions))
     expected = np.sort(
         np.concatenate([60.0 * np.arange(6) - 12.5, 60.0 * np.arange(6) + 12.5]) % 360.0
@@ -89,24 +89,24 @@ def test_roman_arms_come_in_pairs_25_degrees_apart():
 
 def test_secondary_length_applies_only_to_secondary_patterns():
     for pattern in ("4", "roman"):
-        assert np.all(ssg.spike_pattern_arms(pattern, 0.3).length_ratios == 1.0)
+        assert np.all(tsp.spike_pattern_arms(pattern, 0.3).length_ratios == 1.0)
     for pattern in ("6", "8", "jwst"):
-        assert np.any(ssg.spike_pattern_arms(pattern, 0.3).length_ratios == 0.3)
-    assert set(ssg.SECONDARY_LENGTH_PATTERNS) == {"6", "8", "jwst"}
+        assert np.any(tsp.spike_pattern_arms(pattern, 0.3).length_ratios == 0.3)
+    assert set(tsp.SECONDARY_LENGTH_PATTERNS) == {"6", "8", "jwst"}
 
 
 def test_smallest_arm_gap():
     for pattern, gap in (("4", 90.0), ("8", 45.0), ("jwst", 30.0), ("roman", 25.0)):
-        arms = ssg.spike_pattern_arms(pattern)
-        assert np.rad2deg(ssg.smallest_arm_gap(arms.directions)) == pytest.approx(gap)
-    assert ssg.smallest_arm_gap(np.array([1.0])) == pytest.approx(2.0 * np.pi)
+        arms = tsp.spike_pattern_arms(pattern)
+        assert np.rad2deg(tsp.smallest_arm_gap(arms.directions)) == pytest.approx(gap)
+    assert tsp.smallest_arm_gap(np.array([1.0])) == pytest.approx(2.0 * np.pi)
 
 
 @pytest.mark.parametrize("angle", [0.0, 23.0])
 @pytest.mark.parametrize("pattern", ["jwst", "roman"])
 def test_rendered_arms_point_where_the_pattern_says(pattern, angle):
     canvas = star_spikes(pattern, angle, width=1.0)[..., 1]
-    arms = ssg.spike_pattern_arms(pattern)
+    arms = tsp.spike_pattern_arms(pattern)
     degrees = np.sort(np.rad2deg(arms.directions) + angle)
     for direction in degrees:
         assert along(canvas, direction, np.array([100.0]))[0] > 0.02
@@ -187,28 +187,28 @@ def test_red_spikes_reach_farther_than_blue():
 
 
 def test_partial_fringes_shift_colors_partly():
-    scales = ssg.fringe_scales(0.5, 3)
+    scales = tsp.fringe_scales(0.5, 3)
     assert scales == pytest.approx([1.0 + (650 / 550 - 1) / 2, 1.0, 1.0 + (450 / 550 - 1) / 2])
-    assert np.all(ssg.fringe_scales(0.0, 3) == 1.0)
+    assert np.all(tsp.fringe_scales(0.0, 3) == 1.0)
 
 
 def test_mono_images_get_beads_without_color_shift():
     mono = star_spikes("4", 0.0, width=0.0, fringes=1.0, fringe_spacing=16.0, channels=1)
     color = star_spikes("4", 0.0, width=0.0, fringes=1.0, fringe_spacing=16.0, channels=3)
     assert np.array_equal(mono[..., 0], color[..., 1])
-    assert np.all(ssg.fringe_scales(1.0, 1) == 1.0)
+    assert np.all(tsp.fringe_scales(1.0, 1) == 1.0)
 
 
 def test_beads_finer_than_a_pixel_average_out():
     arms = np.deg2rad(np.array([0.0, 30.0, 45.0]))
-    scales = ssg.fringe_scales(1.0, 3)
-    sharp = ssg.fringe_depths(1.0, 20.0, 0.0, 1.0, arms, scales)
+    scales = tsp.fringe_scales(1.0, 3)
+    sharp = tsp.fringe_depths(1.0, 20.0, 0.0, 1.0, arms, scales)
     assert np.all(sharp > 0.9)
     # Wide spikes blur the beads.
-    blurred = ssg.fringe_depths(1.0, 20.0, 5.0, 1.0, arms, scales)
+    blurred = tsp.fringe_depths(1.0, 20.0, 5.0, 1.0, arms, scales)
     assert np.all(blurred < 0.5 * sharp)
     # Beads 2 full-resolution pixels apart vanish in a quarter-size preview.
-    preview = ssg.fringe_depths(1.0, 2.0, 0.0, 0.25, arms, scales)
+    preview = tsp.fringe_depths(1.0, 2.0, 0.0, 0.25, arms, scales)
     assert np.all(preview == 0.0)
 
 
@@ -218,7 +218,7 @@ def test_beads_finer_than_a_pixel_average_out():
 @pytest.mark.parametrize("factor", [2, 4])
 def test_fringed_previews_add_the_brightness_of_full_resolution(factor, pattern, width, spacing):
     image = starfield(1200, 1600, 600, seed=11)
-    stars = ssg.DetectedStars(image)
+    stars = tsp.DetectedStars(image)
     settings = dict(
         weights=stars.selection_weights(20.0, 10.0),
         strength=0.5,
@@ -230,9 +230,9 @@ def test_fringed_previews_add_the_brightness_of_full_resolution(factor, pattern,
         fringes=1.0,
         fringe_spacing=spacing,
     )
-    full, _selection = ssg.render_spikes(image, stars, **settings)
-    preview = ssg.resize_preview(image, image.shape[1] // factor)
-    result, _selection = ssg.render_spikes(preview, stars, render_scale=1.0 / factor, **settings)
+    full, _selection = tsp.render_spikes(image, stars, **settings)
+    preview = tsp.resize_preview(image, image.shape[1] // factor)
+    result, _selection = tsp.render_spikes(preview, stars, render_scale=1.0 / factor, **settings)
     rows, columns, channels = image.shape
     expected = (
         (full - image)

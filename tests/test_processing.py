@@ -5,7 +5,7 @@ from __future__ import annotations
 import numpy as np
 import pytest
 
-from support import ssg, starfield
+from support import tsp, starfield
 
 # A single star in the middle of a blank canvas.
 CANVAS = 401
@@ -14,12 +14,12 @@ LEVEL = 0.3
 
 
 # Patterns of SPIKE_PATTERNS, and a single arm.
-PATTERNS = [key for key, _label in ssg.SPIKE_PATTERNS]
-ONE_ARM = ssg.SpikeArms(np.array([0.0]), np.array([1.0]))
+PATTERNS = [key for key, _label in tsp.SPIKE_PATTERNS]
+ONE_ARM = tsp.SpikeArms(np.array([0.0]), np.array([1.0]))
 
 
 def single_star_spikes(
-    pattern: str | ssg.SpikeArms = "4",
+    pattern: str | tsp.SpikeArms = "4",
     angle: float = 0.0,
     width: float = 2.0,
     length: float = 150.0,
@@ -31,10 +31,10 @@ def single_star_spikes(
     emitter = (row, column, LEVEL, np.full(3, LEVEL, np.float32), 50.0, 1.0)
     arms = (
         pattern
-        if isinstance(pattern, ssg.SpikeArms)
-        else ssg.spike_pattern_arms(pattern, secondary_length_ratio)
+        if isinstance(pattern, tsp.SpikeArms)
+        else tsp.spike_pattern_arms(pattern, secondary_length_ratio)
     )
-    canvas = ssg.draw_point_emitter_spikes(
+    canvas = tsp.draw_point_emitter_spikes(
         (CANVAS, CANVAS, 3), [emitter], length, width, angle, arms=arms
     )
     return canvas[..., 1]
@@ -59,7 +59,7 @@ def arm_extent(canvas: np.ndarray, direction_degrees: float) -> int:
 def field():
     """A full-resolution star field, its catalog and selection weights."""
     image = starfield(1200, 1600, 600, seed=11)
-    catalog = ssg.DetectedStars(image)
+    catalog = tsp.DetectedStars(image)
     weights = catalog.selection_weights(20.0, 10.0)
     return image, catalog, weights
 
@@ -96,10 +96,10 @@ def test_alternating_arms_use_the_secondary_length(width):
 @pytest.mark.parametrize("width", [0.0, 2.0, 5.0])
 @pytest.mark.parametrize("pattern", PATTERNS)
 def test_arms_meet_no_brighter_than_a_single_arm(pattern, width):
-    arms = ssg.spike_pattern_arms(pattern, 0.6)
+    arms = tsp.spike_pattern_arms(pattern, 0.6)
     brightest_arm = max(
         single_star_spikes(
-            ssg.SpikeArms(np.array([direction]), np.array([ratio])), 13.0, width
+            tsp.SpikeArms(np.array([direction]), np.array([ratio])), 13.0, width
         ).max()
         for direction, ratio in zip(arms.directions, arms.length_ratios)
     )
@@ -133,7 +133,7 @@ def test_spike_light_does_not_depend_on_angle_or_position(pattern, width):
 @pytest.mark.parametrize("angle", [0.0, 10.0, 30.0, 45.0])
 def test_cross_profiles_carry_the_line_width(angle, width):
     for line_width in (1.0, 0.25):
-        offsets, values = ssg.spike_cross_profile(line_width, width * line_width, np.deg2rad(angle))
+        offsets, values = tsp.spike_cross_profile(line_width, width * line_width, np.deg2rad(angle))
         spacing = offsets[1] - offsets[0]
         total = spacing * (2.0 * values.sum() - values[0])
         assert total == pytest.approx(line_width, rel=1e-6)
@@ -160,13 +160,13 @@ def test_stars_at_the_minimum_diameter_get_full_weight(field):
 @pytest.mark.parametrize("preview_side", [1200, 800, 400])
 def test_every_preview_resolution_selects_the_same_stars(field, preview_side):
     image, catalog, weights = field
-    preview = ssg.resize_preview(image, preview_side)
+    preview = tsp.resize_preview(image, preview_side)
     full_emitters = catalog.emitters(weights, image.shape[:2])
     preview_emitters = catalog.emitters(weights, preview.shape[:2])
     assert len(full_emitters) > 50
     assert len(preview_emitters) == len(full_emitters)
-    row_factor = ssg.coordinate_factor(image.shape[0], preview.shape[0])
-    column_factor = ssg.coordinate_factor(image.shape[1], preview.shape[1])
+    row_factor = tsp.coordinate_factor(image.shape[0], preview.shape[0])
+    column_factor = tsp.coordinate_factor(image.shape[1], preview.shape[1])
     for full, scaled in zip(full_emitters, preview_emitters):
         assert scaled[0] == pytest.approx(full[0] * row_factor)
         assert scaled[1] == pytest.approx(full[1] * column_factor)
@@ -187,13 +187,13 @@ def test_preview_spikes_carry_the_light_of_full_resolution(
     test_previews_add_the_brightness_of_full_resolution).
     """
     image, catalog, weights = field
-    preview = ssg.resize_preview(image, preview_side)
+    preview = tsp.resize_preview(image, preview_side)
     scale = preview.shape[1] / image.shape[1]
-    settings = dict(arms=ssg.spike_pattern_arms(pattern, 0.7))
-    full_light = ssg.draw_point_emitter_spikes(
+    settings = dict(arms=tsp.spike_pattern_arms(pattern, 0.7))
+    full_light = tsp.draw_point_emitter_spikes(
         image.shape, catalog.emitters(weights, image.shape[:2]), 300.0, width, 17.0, **settings
     ).sum()
-    preview_light = ssg.draw_point_emitter_spikes(
+    preview_light = tsp.draw_point_emitter_spikes(
         preview.shape,
         catalog.emitters(weights, preview.shape[:2]),
         300.0,
@@ -230,10 +230,10 @@ def test_previews_add_the_brightness_of_full_resolution(field, factor, pattern, 
         pattern=pattern,
         secondary_length_ratio=0.7,
     )
-    full_result, _selection = ssg.render_spikes(image, catalog, **settings)
-    preview = ssg.resize_preview(image, image.shape[1] // factor)
+    full_result, _selection = tsp.render_spikes(image, catalog, **settings)
+    preview = tsp.resize_preview(image, image.shape[1] // factor)
     assert preview.shape[:2] == (image.shape[0] // factor, image.shape[1] // factor)
-    preview_result, _selection = ssg.render_spikes(
+    preview_result, _selection = tsp.render_spikes(
         preview, catalog, render_scale=1.0 / factor, **settings
     )
     expected = block_average(full_result - image, factor).sum()
@@ -244,19 +244,19 @@ def test_previews_add_the_brightness_of_full_resolution(field, factor, pattern, 
 def test_overlap_width_of_a_box_profile_is_its_width():
     offsets = np.linspace(0.0, 3.0, 3001)
     box = (offsets <= 1.5).astype(float)
-    assert ssg.overlap_width(offsets, box) == pytest.approx(3.0, rel=2e-3)
+    assert tsp.overlap_width(offsets, box) == pytest.approx(3.0, rel=2e-3)
 
 
 def test_preview_overlap_gain():
     def gain(render_scale, width):
         angles = np.deg2rad([17.0, 62.0])
         line_width, sigma = render_scale, width * render_scale
-        extent = max(ssg.spike_cross_extent(line_width, sigma, theta) for theta in angles)
+        extent = max(tsp.spike_cross_extent(line_width, sigma, theta) for theta in angles)
         profiles = [
-            ssg.spike_cross_profile(line_width, sigma, theta, extent=extent)
+            tsp.spike_cross_profile(line_width, sigma, theta, extent=extent)
             for theta in angles
         ]
-        return ssg.preview_overlap_gain(
+        return tsp.preview_overlap_gain(
             render_scale, width, angles, profiles[0][0], [values for _offsets, values in profiles]
         )
 
@@ -270,7 +270,7 @@ def test_preview_overlap_gain():
 
 
 def render(image, catalog, blocked_mask=None, render_scale=1.0):
-    return ssg.render_spikes(
+    return tsp.render_spikes(
         image,
         catalog,
         catalog.selection_weights(min_diameter=20.0, feather=10.0),
@@ -295,7 +295,7 @@ def test_spikes_only_brighten_the_image(field):
 def test_pixels_without_spikes_are_unchanged(field):
     image, catalog, weights = field
     result, _selection = render(image, catalog)
-    spikes = ssg.draw_point_emitter_spikes(
+    spikes = tsp.draw_point_emitter_spikes(
         image.shape, catalog.emitters(weights, image.shape[:2]), 300.0, 2.0, 0.0
     )
     untouched = spikes.max(axis=2) == 0.0
@@ -321,7 +321,7 @@ def test_a_fully_blocked_image_is_unchanged(field):
 
 def test_mono_images_get_spikes():
     image = starfield(600, 800, 300, seed=4, channels=1)
-    result, _selection = render(image, ssg.DetectedStars(image))
+    result, _selection = render(image, tsp.DetectedStars(image))
     assert result.shape == image.shape
     assert (result > image).sum() > 1_000
 
@@ -330,18 +330,18 @@ def test_mono_images_get_spikes():
 
 
 def test_no_strokes_means_no_mask(qapp):
-    assert ssg.rasterize_mask((), (10, 10), 1.0) is None
+    assert tsp.rasterize_mask((), (10, 10), 1.0) is None
 
 
 @pytest.mark.parametrize("scale", [1.0, 0.5])
 def test_mask_strokes_replay_in_order_at_any_scale(qapp, scale):
     strokes = (
-        ssg.MaskStroke("lasso", ((100, 100), (500, 100), (500, 500), (100, 500))),
-        ssg.MaskStroke("brush", ((100, 300), (500, 300)), erase=True, diameter=40),
-        ssg.MaskStroke("brush", ((700, 300),), diameter=60),
+        tsp.MaskStroke("lasso", ((100, 100), (500, 100), (500, 500), (100, 500))),
+        tsp.MaskStroke("brush", ((100, 300), (500, 300)), erase=True, diameter=40),
+        tsp.MaskStroke("brush", ((700, 300),), diameter=60),
     )
     size = int(800 * scale)
-    mask = ssg.rasterize_mask(strokes, (size, size), scale)
+    mask = tsp.rasterize_mask(strokes, (size, size), scale)
 
     def at(x, y):
         return mask[int(y * scale), int(x * scale)]
@@ -362,9 +362,9 @@ def test_mask_strokes_replay_in_order_at_any_scale(qapp, scale):
 )
 def test_image_layouts_round_trip(shape, layout):
     data = np.arange(np.prod(shape), dtype=np.float32).reshape(shape)
-    hwc, detected = ssg.canonical_hwc(data)
+    hwc, detected = tsp.canonical_hwc(data)
     assert detected == layout and hwc.shape[:2] == (5, 7)
-    assert np.array_equal(ssg.restore_layout(hwc, detected), data)
+    assert np.array_equal(tsp.restore_layout(hwc, detected), data)
 
 
 def test_untouched_float_pixels_keep_out_of_range_values():
@@ -372,10 +372,10 @@ def test_untouched_float_pixels_keep_out_of_range_values():
         [[[1.5, -0.2, 0.5], [0.2, 0.3, 0.4]], [[0.9, 0.95, 1.2], [0.1, 0.1, 0.1]]],
         dtype=np.float32,
     )
-    base, scale = ssg.normalize_image(raw)
+    base, scale = tsp.normalize_image(raw)
     result = base.copy()
     result[1, 1] += 0.25
-    output = ssg.apply_effect_delta(raw, base, result, scale)
+    output = tsp.apply_effect_delta(raw, base, result, scale)
     assert output.dtype == np.float32
     untouched = np.ones(raw.shape[:2], bool)
     untouched[1, 1] = False
@@ -385,11 +385,11 @@ def test_untouched_float_pixels_keep_out_of_range_values():
 
 def test_integer_images_stay_integer_and_clip_at_white():
     raw = np.array([[[1000, 2000, 3000], [65000, 65000, 65000]]], dtype=np.uint16)
-    base, scale = ssg.normalize_image(raw)
+    base, scale = tsp.normalize_image(raw)
     result = base.copy()
     result[0, 1] = 1.0
     result[0, 0] += 0.01
-    output = ssg.apply_effect_delta(raw, base, result, scale)
+    output = tsp.apply_effect_delta(raw, base, result, scale)
     assert output.dtype == np.uint16
     assert (output[0, 1] == 65535).all()
     expected = raw[0, 0].astype(np.float64) + 0.01 * 65535

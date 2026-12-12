@@ -18,7 +18,7 @@ from support import (
     fits_card,
     image_header_cards,
     plate_solution_cards,
-    ssg,
+    tsp,
     write_fits_file,
 )
 
@@ -51,26 +51,26 @@ def solved_file(
 
 
 def keywords(header: str) -> list[str]:
-    return [ssg.card_keyword(card) for card in header.split("\n") if card.strip()]
+    return [tsp.card_keyword(card) for card in header.split("\n") if card.strip()]
 
 
 # ----- reading FITS headers ----------------------------------------------------
 
 
 def test_card_values_are_read_without_quotes_or_comments():
-    assert ssg.card_value(fits_card("OBJECT", "M 31's core", "target")) == "M 31's core"
-    assert ssg.card_value(fits_card("OBJECT", "a / b")) == "a / b"
-    assert ssg.card_value(fits_card("CRVAL1", 150.25, "degrees")) == "150.25"
-    assert ssg.card_value(fits_card("PLTSOLVD", True)) == "T"
-    assert ssg.card_value(fits_card("COMMENT")) is None
-    assert ssg.card_value("HISTORY = not a value card".ljust(80)) is None
+    assert tsp.card_value(fits_card("OBJECT", "M 31's core", "target")) == "M 31's core"
+    assert tsp.card_value(fits_card("OBJECT", "a / b")) == "a / b"
+    assert tsp.card_value(fits_card("CRVAL1", 150.25, "degrees")) == "150.25"
+    assert tsp.card_value(fits_card("PLTSOLVD", True)) == "T"
+    assert tsp.card_value(fits_card("COMMENT")) is None
+    assert tsp.card_value("HISTORY = not a value card".ljust(80)) is None
 
 
 @pytest.mark.parametrize("compress", [False, True])
 def test_reads_the_primary_header(tmp_path, compress):
     path = solved_file(tmp_path, "image.fit.gz" if compress else "image.fit", compress=compress)
-    values = ssg.header_values(ssg.read_fits_image_header(path))
-    assert ssg.header_image_size(values) == (WIDTH, HEIGHT)
+    values = tsp.header_values(tsp.read_fits_image_header(path))
+    assert tsp.header_image_size(values) == (WIDTH, HEIGHT)
     assert values["CTYPE1"] == "RA---TAN-SIP"
     assert values["CRVAL1"] == "150.0"
 
@@ -96,28 +96,28 @@ def test_reads_the_image_header_of_a_tile_compressed_file(tmp_path):
         *plate_solution_cards(),
     ]
     path = write_fits_file(tmp_path / "image.fit.fz", primary, extension)
-    values = ssg.header_values(ssg.read_fits_image_header(path))
-    assert ssg.header_image_size(values) == (WIDTH, HEIGHT)
+    values = tsp.header_values(tsp.read_fits_image_header(path))
+    assert tsp.header_image_size(values) == (WIDTH, HEIGHT)
     assert values["CTYPE2"] == "DEC--TAN-SIP"
 
 
 def test_a_file_that_isnt_fits_is_rejected(tmp_path):
     path = tmp_path / "notes.fit"
     path.write_text("These are not the pixels you are looking for.\n")
-    with pytest.raises(ssg.PlateSolutionError, match="notes.fit isn't a FITS file"):
-        ssg.read_fits_image_header(str(path))
+    with pytest.raises(tsp.PlateSolutionError, match="notes.fit isn't a FITS file"):
+        tsp.read_fits_image_header(str(path))
 
 
 def test_a_header_without_an_end_card_is_rejected(tmp_path):
     path = tmp_path / "cut.fit"
     path.write_bytes(fits_card("SIMPLE", True).encode("ascii") * 72)
-    with pytest.raises(ssg.PlateSolutionError, match="incomplete FITS header"):
-        ssg.read_fits_image_header(str(path))
+    with pytest.raises(tsp.PlateSolutionError, match="incomplete FITS header"):
+        tsp.read_fits_image_header(str(path))
 
 
 def test_a_missing_file_is_reported(tmp_path):
-    with pytest.raises(ssg.PlateSolutionError, match="gone.fit couldn't be read"):
-        ssg.read_fits_image_header(str(tmp_path / "gone.fit"))
+    with pytest.raises(tsp.PlateSolutionError, match="gone.fit couldn't be read"):
+        tsp.read_fits_image_header(str(tmp_path / "gone.fit"))
 
 
 # ----- copying into the image's header ---------------------------------------------
@@ -129,16 +129,16 @@ def test_the_plate_solution_is_copied_and_other_keywords_kept(tmp_path):
     siril.header_cards.append(fits_card("OBJCTRA", "09 59 00.000"))
     original = siril.get_image_fits_header()
 
-    previous = ssg.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
+    previous = tsp.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
 
     assert previous == original
     assert siril.solved
-    assert ssg.image_plate_solved(siril, SHAPE)
+    assert tsp.image_plate_solved(siril, SHAPE)
     header = siril.header_sets[-1]
     sent = keywords(header)
     assert sent[-1] == "END"
     # The image keeps its own keywords, including its exposure, not the file's.
-    values = ssg.header_values(header.split("\n"))
+    values = tsp.header_values(header.split("\n"))
     assert values["EXPTIME"] == "60.0"
     assert values["NAXIS1"] == str(WIDTH)
     for keyword in ("CTYPE1", "CRVAL1", "CDELT2", "PC1_1", "A_ORDER", "A_2_0", "B_0_2", "PLTSOLVD"):
@@ -150,7 +150,7 @@ def test_the_plate_solution_is_copied_and_other_keywords_kept(tmp_path):
 def test_sirils_header_terminator_is_not_sent_back(tmp_path):
     siril = unsolved_siril(tmp_path)
     assert siril.get_image_fits_header().endswith("\n\x00")
-    ssg.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
+    tsp.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
     header = siril.header_sets[-1]
     assert "\x00" not in header
     assert all(len(card) == 80 for card in header.split("\n"))
@@ -159,7 +159,7 @@ def test_sirils_header_terminator_is_not_sent_back(tmp_path):
 
 def test_siril_header_cards_drop_characters_fits_doesnt_allow():
     header = "SIMPLE  =                    T\nBAD\tKEY= 1\n\n\x00"
-    cards = ssg.siril_header_cards(header)
+    cards = tsp.siril_header_cards(header)
     assert [card.rstrip() for card in cards] == ["SIMPLE  =                    T", "BADKEY= 1"]
     assert all(len(card) == 80 for card in cards)
 
@@ -175,7 +175,7 @@ def test_a_tile_compressed_file_can_be_the_source(tmp_path):
         *plate_solution_cards(),
     ]
     path = write_fits_file(tmp_path / "starless.fit.fz", primary, extension)
-    ssg.copy_plate_solution(siril, path, SHAPE)
+    tsp.copy_plate_solution(siril, path, SHAPE)
     assert siril.solved
 
 
@@ -184,7 +184,7 @@ def test_matching_row_orders_are_accepted(tmp_path, top_down):
     siril = unsolved_siril(tmp_path)
     if top_down:
         siril.header_cards.append(fits_card("ROWORDER", "TOP-DOWN"))
-    ssg.copy_plate_solution(siril, solved_file(tmp_path, top_down=top_down), SHAPE)
+    tsp.copy_plate_solution(siril, solved_file(tmp_path, top_down=top_down), SHAPE)
     assert siril.solved
 
 
@@ -218,24 +218,24 @@ def test_matching_row_orders_are_accepted(tmp_path, top_down):
 )
 def test_unusable_files_change_nothing(tmp_path, make_file, message):
     siril = unsolved_siril(tmp_path)
-    with pytest.raises(ssg.PlateSolutionError, match=message):
-        ssg.copy_plate_solution(siril, make_file(tmp_path), SHAPE)
+    with pytest.raises(tsp.PlateSolutionError, match=message):
+        tsp.copy_plate_solution(siril, make_file(tmp_path), SHAPE)
     assert siril.header_sets == []
     assert not siril.solved
 
 
 def test_a_header_siril_refuses_is_reported(tmp_path):
     siril = unsolved_siril(tmp_path, header_rejected=True)
-    with pytest.raises(ssg.PlateSolutionError, match="Siril didn't accept"):
-        ssg.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
+    with pytest.raises(tsp.PlateSolutionError, match="Siril didn't accept"):
+        tsp.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
     assert not siril.solved
 
 
 def test_a_plate_solution_siril_doesnt_load_is_undone(tmp_path):
     siril = unsolved_siril(tmp_path, header_ignored=True)
     original = siril.get_image_fits_header()
-    with pytest.raises(ssg.PlateSolutionError, match="didn't load the plate solution"):
-        ssg.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
+    with pytest.raises(tsp.PlateSolutionError, match="didn't load the plate solution"):
+        tsp.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
     assert siril.header_sets[-1] == original
     assert siril.get_image_fits_header() == original
 
@@ -243,8 +243,8 @@ def test_a_plate_solution_siril_doesnt_load_is_undone(tmp_path):
 def test_an_image_without_a_header_is_reported(tmp_path):
     siril = unsolved_siril(tmp_path)
     siril.get_image_fits_header = lambda: None
-    with pytest.raises(ssg.PlateSolutionError, match="didn't provide the image's FITS header"):
-        ssg.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
+    with pytest.raises(tsp.PlateSolutionError, match="didn't provide the image's FITS header"):
+        tsp.copy_plate_solution(siril, solved_file(tmp_path), SHAPE)
     assert siril.header_sets == []
 
 
@@ -261,7 +261,7 @@ def test_an_unsolved_image_offers_to_copy_a_plate_solution(open_window):
 
 @pytest.mark.parametrize("catalog", [{}, {"catalog_installed": False}], ids=["solved", "no-catalog"])
 def test_a_solved_image_has_no_copy_button(open_window, monkeypatch, catalog):
-    monkeypatch.setattr(ssg, "CATALOG_FILE_WAIT", 0.3)
+    monkeypatch.setattr(tsp, "CATALOG_FILE_WAIT", 0.3)
     driver = open_window(catalog=catalog)
     assert driver.wait_until(lambda: driver.window.selection_count_label.text().endswith("selected"))
     assert not driver.window.copy_solution_button.isVisible()
@@ -358,7 +358,7 @@ def test_the_copy_button_asks_for_a_file(open_window, tmp_path, monkeypatch):
         assert "*.fit" in file_filter
         return next(answers)
 
-    monkeypatch.setattr(ssg.QFileDialog, "getOpenFileName", staticmethod(choose))
+    monkeypatch.setattr(tsp.QFileDialog, "getOpenFileName", staticmethod(choose))
     window.copy_solution_button.click()
     assert siril.header_sets == []
     window.copy_solution_button.click()

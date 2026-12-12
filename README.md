@@ -1,4 +1,4 @@
-# Star Spike Generator
+# Telescope Spikes
 
 A Python script for [Siril](https://siril.org/) that adds diffraction spikes to
 the stars of a stretched image. On a plate-solved image the stars come from
@@ -54,36 +54,36 @@ back to Siril as a single undoable step.
 
 ### Download
 
-Download `Star_Spike_Generator.py` from the
-[latest release](https://github.com/damienstuart/Star_Spike_Generator/releases/latest),
+Download `Telescope_Spikes.py` from the
+[latest release](https://github.com/damienstuart/Telescope_Spikes/releases/latest),
 or directly with this link:
-[Star_Spike_Generator.py](https://github.com/damienstuart/Star_Spike_Generator/releases/latest/download/Star_Spike_Generator.py).
+[Telescope_Spikes.py](https://github.com/damienstuart/Telescope_Spikes/releases/latest/download/Telescope_Spikes.py).
 
 From a terminal:
 
 ```sh
-curl -LO https://github.com/damienstuart/Star_Spike_Generator/releases/latest/download/Star_Spike_Generator.py
+curl -LO https://github.com/damienstuart/Telescope_Spikes/releases/latest/download/Telescope_Spikes.py
 ```
 
-The [releases page](https://github.com/damienstuart/Star_Spike_Generator/releases)
+The [releases page](https://github.com/damienstuart/Telescope_Spikes/releases)
 lists every version and its changes.
 
 To run the development version instead, clone the repository. The `main`
 branch can contain changes that are not yet released.
 
 ```sh
-git clone https://github.com/damienstuart/Star_Spike_Generator.git
+git clone https://github.com/damienstuart/Telescope_Spikes.git
 ```
 
 ### Install in Siril
 
-1. Put `Star_Spike_Generator.py` in a folder listed under
+1. Put `Telescope_Spikes.py` in a folder listed under
    **Preferences → Scripts** in Siril, or add the cloned repository's folder to
    that list.
 2. Refresh the scripts list.
-3. Run **Star_Spike_Generator** from the **Scripts** menu.
+3. Run **Telescope_Spikes** from the **Scripts** menu.
 
-To update, replace `Star_Spike_Generator.py` with the file from a newer
+To update, replace `Telescope_Spikes.py` with the file from a newer
 release. Saved settings are stored separately and are kept.
 
 ## Usage
@@ -179,9 +179,12 @@ Both turn the mask off but keep the painted mask. Double-click a slider to
 return it to its saved value, or to its default if no settings have been
 saved.
 
-The settings are stored in `~/.config/StarSpikeGenerator/settings.ini` on macOS
-and Linux, and in `%APPDATA%\StarSpikeGenerator\settings.ini` on Windows.
-Deleting the file restores the defaults.
+The settings are stored in `~/.config/TelescopeSpikes/settings.ini` on macOS
+and Linux, and in `%APPDATA%\TelescopeSpikes\settings.ini` on Windows.
+Settings saved by Star Spike Generator, the script's previous name, in the
+`StarSpikeGenerator` folder next to it, are copied into this file when it
+doesn't exist yet. Deleting the file, and that older folder if present,
+restores the defaults.
 
 ### Mask
 
