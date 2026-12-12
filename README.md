@@ -121,6 +121,7 @@ Every control has a tooltip with more detail.
 | Select stars by | Catalog brightness, Size in image | Catalog brightness | How stars are chosen. Catalog brightness needs a plate-solved image and Siril's local Gaia catalog; when either is missing, the reason shows below the control and Size in image is used. |
 | Magnitude limit | 3–13 mag | 10 mag | Catalog brightness: stars at least this bright get full spikes. |
 | Fade range | 0–2 mag | 0.5 mag | Catalog brightness: stars up to this much fainter than the limit get fainter, shorter spikes. |
+| Length follows brightness | 0–100% | 40% | Catalog brightness: how much shorter the spikes of fainter stars are. 0% gives every selected star the full **Length**; 100% makes length follow the square root of the star's brightness, as diffraction spikes do in telescope images, so a star 5 magnitudes fainter gets spikes a tenth as long. |
 | Minimum diameter | 1–300 px | 100 px | Size in image: stars at least this size get full spikes. Measured in full-resolution pixels, out to the faint edge of the star's halo. |
 | Cutoff feather | 0.5–40 px | 40 px | Size in image: stars up to this much smaller than the minimum get fainter, shorter spikes. |
 | Highlight selected stars | on/off | off | Tints the stars that get spikes green in the preview. |
@@ -138,7 +139,7 @@ so and selects stars by size; solve the image again to use the catalog.
 |---|---|---|---|
 | Pattern | see below | 4 spikes (Hubble) | Spike pattern around each star. |
 | Angle | 0–180° | 0° | Rotation of the pattern, counter-clockwise. |
-| Length | 2–600 px | 400 px | Spike length on the brightest (Catalog brightness) or largest (Size in image) selected star, in full-resolution pixels. Fainter or smaller stars get shorter spikes. |
+| Length | 2–600 px | 400 px | Spike length on the brightest (Catalog brightness) or largest (Size in image) selected star, in full-resolution pixels. Fainter or smaller stars get shorter spikes; with Catalog brightness, **Length follows brightness** sets how much shorter. |
 | Secondary length | 10–200% | 60% | Length of the secondary spikes, relative to **Length**: every second spike of the 6- and 8-spike patterns, and JWST's short pair. |
 | Width | 0–10 px | 3 px | Width of the spike lines in full-resolution pixels. 0 draws crisp one-pixel lines; larger values draw softer, wider lines. |
 | Strength | 0–2 | 0.75 | Spike brightness. Each star's spikes are also scaled by the star's own brightness. |

@@ -258,22 +258,78 @@ def test_stars_at_the_magnitude_limit_get_full_weight(sky):
     assert step.tolist() == [1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0]
 
 
-def test_spike_length_follows_catalog_brightness(sky):
+def emitter_sizes(sky, **sizing) -> tuple[np.ndarray, np.ndarray]:
+    """Spike length factors of the selected catalog stars, and their magnitudes."""
     image, _stars, catalog = sky
     weights = catalog.selection_weights(10.0, 0.5)
-    emitters = catalog.emitters(weights, image.shape[:2])
+    emitters = catalog.emitters(weights, image.shape[:2], **sizing)
     selected = np.flatnonzero(weights > tsp.SELECTION_EPSILON)
-    magnitudes = catalog.magnitudes[selected]
-    sizes = np.array([emitter[4] for emitter in emitters])
+    return np.array([emitter[4] for emitter in emitters]), catalog.magnitudes[selected]
+
+
+def test_spike_length_follows_catalog_brightness(sky):
+    sizes, magnitudes = emitter_sizes(sky)
+    # The default, 40%, makes length follow the fifth root of brightness.
     expected = np.clip(
-        10.0 ** (-0.4 * (magnitudes - magnitudes.min()) * tsp.CATALOG_SIZE_EXPONENT),
-        tsp.CATALOG_SIZE_FLOOR,
-        1.0,
-    )
+        10.0 ** (-0.4 * (magnitudes - magnitudes.min())), 2.0 ** -10, 1.0
+    ) ** 0.2
     assert np.allclose(sizes, expected)
     assert sizes.max() == 1.0
     order = np.argsort(magnitudes)
     assert (np.diff(sizes[order]) <= 1e-12).all()
+
+
+@pytest.mark.parametrize(
+    "percent, exponent", [(0.0, 0.0), (40.0, 0.2), (100.0, 0.5), (-5.0, 0.0), (150.0, 0.5)]
+)
+def test_length_follows_brightness_sets_the_exponent(percent, exponent):
+    assert tsp.catalog_length_exponent(percent) == pytest.approx(exponent)
+
+
+def test_zero_length_follows_brightness_gives_equal_lengths(sky):
+    sizes, _magnitudes = emitter_sizes(sky, length_exponent=0.0)
+    assert (sizes == 1.0).all()
+
+
+def test_full_length_follows_brightness_uses_the_square_root(sky):
+    sizes, magnitudes = emitter_sizes(sky, length_exponent=tsp.catalog_length_exponent(100.0))
+    flux_ratio = 10.0 ** (-0.4 * (magnitudes - magnitudes.min()))
+    assert np.allclose(sizes, np.sqrt(flux_ratio))
+    # A star 5 magnitudes fainter gets spikes a tenth as long.
+    assert tsp.catalog_length_exponent(100.0) * -0.4 * 5.0 == pytest.approx(-1.0)
+
+
+def test_far_fainter_stars_are_sized_at_the_floor():
+    image = blank_image(400, 400)
+    for row, column, level in ((100, 100, 0.9), (300, 300, 0.4)):
+        image[row - 2:row + 3, column - 2:column + 3] = level
+    # The second star is 10 magnitudes fainter than the first.
+    catalog = tsp.CatalogStars(image, np.array([100.5, 300.5]), np.array([100.5, 300.5]), np.array([3.0, 13.0]))
+    weights = np.ones(2)
+    for exponent in (0.2, 0.5):
+        sizes = [emitter[4] for emitter in catalog.emitters(weights, image.shape[:2], exponent)]
+        assert sizes[0] == 1.0
+        assert sizes[1] == pytest.approx((2.0 ** -10) ** exponent)
+
+
+def test_steeper_length_falloff_shortens_fainter_stars_spikes(sky):
+    image, _stars, catalog = sky
+    weights = catalog.selection_weights(10.0, 0.5)
+    kwargs = dict(strength=0.75, length=300.0, width=2.0, angle=0.0)
+    light = {}
+    for percent in (0.0, 40.0, 100.0):
+        result, _selection = tsp.render_spikes(
+            image, catalog, weights,
+            sizing={"length_exponent": tsp.catalog_length_exponent(percent)}, **kwargs,
+        )
+        light[percent] = float((result - image).sum())
+    assert light[0.0] > light[40.0] > light[100.0] > 0.0
+    default, _selection = tsp.render_spikes(image, catalog, weights, **kwargs)
+    explicit, _selection = tsp.render_spikes(
+        image, catalog, weights,
+        sizing={"length_exponent": tsp.catalog_length_exponent(40.0)}, **kwargs,
+    )
+    assert np.array_equal(default, explicit)
 
 
 @pytest.mark.parametrize("preview_side", [800, 400])
@@ -359,6 +415,7 @@ def visible_rows(window) -> set[str]:
         for label, control in (
             ("magnitude", window.magnitude_limit_control),
             ("fade", window.magnitude_fade_control),
+            ("length", window.length_follows_brightness_control),
             ("diameter", window.min_diameter_control),
             ("feather", window.feather_control),
         )
@@ -369,7 +426,7 @@ def visible_rows(window) -> set[str]:
 def test_catalog_brightness_is_used_on_plate_solved_images(solved):
     window = solved.window
     assert window.star_source() == "catalog"
-    assert visible_rows(window) == {"magnitude", "fade"}
+    assert visible_rows(window) == {"magnitude", "fade", "length"}
     assert not window.star_source_note.isVisible()
     assert not solved.siril.markers_shown and not solved.siril.annotations_on
     assert "plate-solved" in window.input_note.text()
@@ -414,8 +471,22 @@ def test_switching_star_source_changes_the_stars(solved):
     image_preview = solved.refresh_preview()
     assert not np.array_equal(catalog_preview, image_preview)
     solved.choose_combo_data(window.star_source_combo, "catalog")
-    assert visible_rows(window) == {"magnitude", "fade"}
+    assert visible_rows(window) == {"magnitude", "fade", "length"}
     assert np.array_equal(solved.refresh_preview(), catalog_preview)
+
+
+def test_length_follows_brightness_applies_to_catalog_brightness_only(solved):
+    window = solved.window
+    assert window.spike_parameters()["sizing"] == {"length_exponent": pytest.approx(0.2)}
+    default_preview = solved.refresh_preview()
+    window.length_follows_brightness_control.setValue(100.0)
+    assert window.spike_parameters()["sizing"] == {"length_exponent": pytest.approx(0.5)}
+    steep_preview = solved.refresh_preview()
+    assert not np.array_equal(steep_preview, default_preview)
+    # Fainter stars' spikes get shorter, so less spike light is added.
+    assert steep_preview.sum() < default_preview.sum()
+    solved.choose_combo_data(window.star_source_combo, "image")
+    assert window.spike_parameters()["sizing"] == {}
 
 
 def test_magnitude_limit_changes_the_selected_count(solved):
@@ -432,6 +503,7 @@ def test_catalog_settings_are_saved(open_window):
     first = open_window(catalog={})
     first.window.magnitude_limit_control.setValue(8.5)
     first.window.magnitude_fade_control.setValue(1.0)
+    first.window.length_follows_brightness_control.setValue(75.0)
     first.window.save_settings_button.click()
     first.process_events()
     first.window.close()
@@ -439,6 +511,7 @@ def test_catalog_settings_are_saved(open_window):
     assert second.window.star_source() == "catalog"
     assert second.window.magnitude_limit_control.value() == 8.5
     assert second.window.magnitude_fade_control.value() == 1.0
+    assert second.window.length_follows_brightness_control.value() == 75.0
 
 
 @pytest.mark.parametrize("scene_size", [SMALL_SCENE, LARGE_SCENE])
